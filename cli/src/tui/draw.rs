@@ -264,7 +264,7 @@ impl App {
                 let mut lines = vec![Line::from(Span::styled(
                     format!(
                         "{} · {}{} · {when} {stamp} ago",
-                        source(i),
+                        origin(i),
                         if i.is_fyi() { "FYI · " } else { "" },
                         i.priority_label()
                     ),
@@ -478,12 +478,29 @@ pub(super) fn source(i: &Item) -> String {
     if !i.name.is_empty() {
         return i.name.clone();
     }
-    [i.source_host.as_str(), i.source_project.as_str()]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(":")
+    [
+        crate::machine::label(&i.source_host),
+        i.source_project.as_str(),
+    ]
+    .iter()
+    .filter(|s| !s.is_empty())
+    .cloned()
+    .collect::<Vec<_>>()
+    .join(":")
+}
+
+/// Who is asking and from where, for the detail pane: name, machine label, project.
+pub(super) fn origin(i: &Item) -> String {
+    [
+        i.name.as_str(),
+        crate::machine::label(&i.source_host),
+        i.source_project.as_str(),
+    ]
+    .iter()
+    .filter(|s| !s.is_empty())
+    .cloned()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// Compact relative age like `2m`, `1h`, `3d` from an RFC 3339 timestamp.
@@ -734,6 +751,21 @@ mod tests {
     }
 
     #[test]
+    fn machine_shows_as_its_friendly_label_including_old_raw_hostnames() {
+        let mut i = item("mac01", "open", &[], "");
+        i.source_host = "Carloss-MacBook-Pro.local".into();
+        i.source_project = "lam".into();
+        let mut a = App::new("host".into());
+        a.set_items(vec![i.clone()]);
+        let text = screen_text(&render(&a, 120, 24));
+        assert!(text.contains("0:lam · mbp · mondrio · lam"), "{text}");
+        i.name.clear();
+        assert_eq!(source(&i), "mbp · mondrio:lam");
+        i.source_host = "old-box".into();
+        assert_eq!(source(&i), "old-box:lam");
+    }
+
+    #[test]
     fn fyi_history_shows_the_saved_reply() {
         let mut i = super::super::tests::fyi();
         i.status = "dismissed".into();
@@ -944,7 +976,7 @@ mod tests {
         let marker = footer.find("ship (recommended)").unwrap() as u16;
         assert_eq!(buf[(marker, 22)].fg, Color::Yellow);
         assert_eq!(
-            a.handle(super::super::tests::key('2')),
+            a.handle_key(super::super::tests::key('2')),
             Some(super::super::Action::Resolve {
                 id: "rec01".into(),
                 choice: Some("ship".into()),
@@ -952,7 +984,7 @@ mod tests {
             })
         );
         assert_eq!(
-            a.handle(super::super::tests::key('1')),
+            a.handle_key(super::super::tests::key('1')),
             Some(super::super::Action::Resolve {
                 id: "rec01".into(),
                 choice: Some("wait".into()),
@@ -968,7 +1000,7 @@ mod tests {
         i.response_choice = Some("wait".into());
         i.response_by = Some("phone".into());
         let mut a = App::new("host".into());
-        a.add_history(vec![i], true);
+        a.add_history(vec![i], true, false);
         a.tab = Tab::History;
         let text = screen_text(&render(&a, 110, 24));
         assert!(text.contains("✓ wait"), "{text}");
@@ -986,7 +1018,7 @@ mod tests {
         i.response_choice = Some("wait".into());
         i.response_by = Some("phone".into());
         let mut a = App::new("host".into());
-        a.add_history(vec![i], true);
+        a.add_history(vec![i], true, false);
         a.tab = Tab::History;
         let text = screen_text(&render(&a, 110, 24));
         assert!(text.contains("resolved via phone: wait"), "{text}");

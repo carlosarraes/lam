@@ -3,6 +3,7 @@ package dev.carraes.lam.ui.history
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
@@ -35,6 +36,12 @@ fun HistoryScreen(state: HistoryState, onQuery: (String) -> Unit, onType: (ItemT
     var filters by rememberSaveable { mutableStateOf(false) }
     var destination by rememberSaveable { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val list = rememberLazyListState()
+    // Keyed rows keep a reader mid-list in place when newer rows land; at the top, show them.
+    val atTop by remember { derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 } }
+    val newest = state.items.firstOrNull()?.id
+    val reveal = atTop
+    LaunchedEffect(newest) { if (reveal) list.scrollToItem(0) }
     Surface(Modifier.fillMaxSize(), color = Graphite) {
         Column(Modifier.safeDrawingPadding()) {
             QueueTopBar(stringResource(R.string.history_title), onRequests, {}, onSettings, { search = !search },
@@ -51,7 +58,7 @@ fun HistoryScreen(state: HistoryState, onQuery: (String) -> Unit, onType: (ItemT
                 TextButton(onRefresh, enabled = !state.loading) { Text(stringResource(R.string.detail_refresh)) }
             }
             PullToRefreshBox(state.loading, onRefresh, Modifier.weight(1f)) {
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     if (state.stale) item {
                         Text(stringResource(R.string.history_offline))
                         Text(state.lastSuccess?.let { stringResource(R.string.requests_last_success, historyTime(it.toString())) }

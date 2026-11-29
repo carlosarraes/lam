@@ -257,7 +257,7 @@ internal class RequestsFakeRepository : ItemRepository {
     override fun history(query: HistoryQuery) = flowOf(emptyList<Item>())
     override val cachedHistory = flowOf(emptyList<Item>())
     override suspend fun refreshItem(id: String) = false
-    override suspend fun refreshHistory(query: HistoryQuery, cursor: String?) = HistoryResult(false, null)
+    override suspend fun refreshHistory(query: HistoryQuery, cursor: String?, merge: Boolean) = HistoryResult(false, null)
     override suspend fun answer(id: String, answer: FinalAnswer) = false
     val pendingCalls = mutableListOf<Pair<String, Boolean>>()
     var pendingGate: CompletableDeferred<Unit>? = null

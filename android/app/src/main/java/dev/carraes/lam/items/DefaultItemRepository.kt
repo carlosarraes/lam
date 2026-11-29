@@ -192,12 +192,12 @@ internal class DefaultItemRepository(
         commit(session) { storage.upsert(listOf(ItemMapper.toEntity(item))) }
     }
 
-    override suspend fun refreshHistory(query: HistoryQuery, cursor: String?): HistoryResult {
+    override suspend fun refreshHistory(query: HistoryQuery, cursor: String?, merge: Boolean): HistoryResult {
         var nextCursor: String? = null
         val succeeded = operation { session ->
             val page = session.api.getHistory(query.query, query.priority, query.type, cursor)
             commit(session) {
-                storage.cacheHistory(query.key, page.items.map(ItemMapper::toEntity), replace = cursor == null)
+                storage.cacheHistory(query.key, page.items.map(ItemMapper::toEntity), replace = cursor == null && !merge)
                 nextCursor = page.nextCursor
             }
         }
@@ -220,6 +220,16 @@ internal class DefaultItemRepository(
         }
         // The generation guard prevents submission after unpair while the preflight read was pending.
         if (!prepareSubmission(session, id)) return@operation false
+        val tag = UUID.randomUUID().toString()
+        var snapshot: ItemEntity? = null
+        // Leave the queue and top history now; the canonical result or a rollback settles it.
+        if (!commit(session) {
+            snapshot = storage.get(id)?.also { current ->
+                val closed = ItemMapper.toEntity(current.canonical.closedBy(answer, clock.instant().toString())).copy(optimisticTag = tag)
+                storage.optimistic(current, closed)
+                storage.cacheHistory(HistoryQuery().key, listOf(closed), replace = false)
+            }
+        }) return@operation false
         try {
             val result = when (answer) {
                 FinalAnswer.Complete -> session.api.complete(id)
@@ -231,10 +241,21 @@ internal class DefaultItemRepository(
                 storage.upsert(listOf(ItemMapper.toEntity(result)))
                 unresolvedFinalAnswer = null
             }
-        } catch (error: ApiError) {
+        } catch (error: Exception) {
+            snapshot?.let { previous -> withContext(NonCancellable) { commit(session) { storage.rollback(previous, tag) } } }
+            if (error !is ApiError) throw error
             mutationFailed(session, id, error, finalAnswer = true)
             false
         }
+    }
+
+    private fun ItemDto.closedBy(answer: FinalAnswer, at: String): ItemDto = when (answer) {
+        FinalAnswer.Dismiss -> copy(status = StatusDto.DISMISSED, resolvedAt = resolvedAt ?: at)
+        FinalAnswer.Complete -> copy(status = StatusDto.RESOLVED, resolvedAt = at, responseBy = ResponseByDto.PHONE)
+        is FinalAnswer.Choice -> copy(status = StatusDto.RESOLVED, resolvedAt = at, responseChoice = answer.value, responseBy = ResponseByDto.PHONE)
+        is FinalAnswer.Text -> if (kind == ItemKindDto.FYI) {
+            copy(status = StatusDto.DISMISSED, resolvedAt = resolvedAt ?: at, seenAt = seenAt ?: at, responseText = answer.value, responseBy = ResponseByDto.PHONE)
+        } else copy(status = StatusDto.RESOLVED, resolvedAt = at, responseText = answer.value, responseBy = ResponseByDto.PHONE)
     }
 
     override suspend fun setCheck(id: String, index: Int, done: Boolean): Boolean = operation(mutation = true) { session ->

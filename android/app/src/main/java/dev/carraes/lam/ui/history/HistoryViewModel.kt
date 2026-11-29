@@ -31,13 +31,13 @@ class HistoryViewModel(private val repository: ItemRepository,
     private val fallback = MutableStateFlow(false)
     private var visible = false
     private var refreshPending = false
+    private var headLoading = false
+    private var paged = false
 
     init {
         viewModelScope.launch {
             reconciliations.drop(1).collect {
-                if (visible) {
-                    if (state.value.loading) refreshPending = true else fetch(null)
-                }
+                if (visible) refreshNewest()
             }
         }
         viewModelScope.launch {
@@ -59,8 +59,15 @@ class HistoryViewModel(private val repository: ItemRepository,
     fun refresh() { if (!state.value.loading) fetch(null) }
     fun loadMore() { state.value.nextCursor?.let { if (!state.value.loading) fetch(it) } }
     fun setVisible(value: Boolean) {
+        val shown = value && !visible
         visible = value
         if (!value) refreshPending = false
+        if (shown && !headLoading) refreshNewest()
+    }
+
+    // Merges the newest page on top, so rows already paged in (and the scroll over them) stay.
+    private fun refreshNewest() {
+        if (state.value.loading) refreshPending = true else fetch(null, merge = true)
     }
 
     private fun change(query: HistoryQuery) { if (query != state.value.query) select(query) }
@@ -68,6 +75,7 @@ class HistoryViewModel(private val repository: ItemRepository,
     private fun select(query: HistoryQuery) {
         revision++
         refreshPending = false
+        paged = false
         cache?.cancel()
         page?.cancel()
         fallback.value = false
@@ -78,7 +86,7 @@ class HistoryViewModel(private val repository: ItemRepository,
                 if (incomplete) cached.filter { row ->
                     (query.priority == null || row.priority == query.priority) &&
                         (query.type == null || row.requestType == query.type) &&
-                        (query.query.isNullOrBlank() || listOf(row.title, row.agentDisplay, row.body, "${row.sourceHost}:${row.sourceProject}")
+                        (query.query.isNullOrBlank() || listOf(row.title, row.agentDisplay, row.body, row.origin, "${row.sourceHost}:${row.sourceProject}")
                             .any { it.contains(query.query.trim(), ignoreCase = true) })
                 } else remote
             }.collect { items ->
@@ -89,21 +97,25 @@ class HistoryViewModel(private val repository: ItemRepository,
         fetch(null)
     }
 
-    private fun fetch(cursor: String?) {
+    private fun fetch(cursor: String?, merge: Boolean = false) {
         val selected = revision
         val query = state.value.query
+        headLoading = cursor == null
         mutableState.update { it.copy(loading = true, loadFailed = false) }
         page = viewModelScope.launch {
-            val result = repository.refreshHistory(query, cursor)
+            val result = repository.refreshHistory(query, cursor, merge)
             if (selected == revision) {
+                headLoading = false
                 fallback.value = !result.succeeded
+                val keepCursor = merge && paged
+                if (result.succeeded) paged = true
                 mutableState.update {
                     it.copy(loading = false, loadFailed = !result.succeeded, incomplete = !result.succeeded,
-                        nextCursor = if (result.succeeded) result.nextCursor else it.nextCursor)
+                        nextCursor = if (result.succeeded && !keepCursor) result.nextCursor else it.nextCursor)
                 }
                 if (refreshPending && visible) {
                     refreshPending = false
-                    fetch(null)
+                    fetch(null, merge = true)
                 }
             }
         }

@@ -505,6 +505,36 @@ class ItemRepositoryTest {
         assertEquals(1, f.api.submissions)
     }
 
+    @Test fun `answer leaves the queue and tops history before the server replies`() = runTest {
+        val f = fixture()
+        f.repo.refresh()
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.result = item(status = StatusDto.RESOLVED).copy(version = 2, responseChoice = "done", responseBy = ResponseByDto.PHONE)
+        val write = async { f.repo.answer("a", FinalAnswer.Choice("done")) }
+        runCurrent()
+        assertTrue(f.repo.openItems.first().isEmpty())
+        val optimistic = f.repo.history().first().single()
+        assertEquals(StatusDto.RESOLVED, optimistic.status)
+        assertEquals("done", optimistic.responseChoice)
+        assertEquals(NOW.toString(), optimistic.resolvedAt)
+        release.complete(Unit)
+        assertTrue(write.await())
+        assertEquals(2L, f.repo.history().first().single().version)
+        assertNull(f.store.get("a")!!.optimisticTag)
+    }
+
+    @Test fun `rejected answer returns to the queue and leaves history`() = runTest {
+        val f = fixture()
+        f.repo.refresh()
+        f.api.writeError = ApiError.Validation(null)
+        val error = async { f.repo.errors.first() }
+        assertFalse(f.repo.answer("a", FinalAnswer.Dismiss))
+        assertEquals(listOf("a"), f.repo.openItems.first().map { it.id })
+        assertTrue(f.repo.history().first().none { it.status != StatusDto.OPEN })
+        assertTrue(error.await() is ApiError.Validation)
+    }
+
     @Test fun `check completion uses canonical closure and version`() = runTest {
         val f = fixture()
         f.repo.refresh()

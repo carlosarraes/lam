@@ -27,6 +27,8 @@ pub enum Action {
     LoadHistory {
         before: Option<String>,
     },
+    /// The history tab became visible again: fetch the newest page and merge it in at the top.
+    RefreshHistory,
     Resolve {
         id: String,
         choice: Option<String>,
@@ -94,6 +96,9 @@ pub struct App {
     history_end: bool,
     /// A page is in flight. The network thread is serial, so there is at most one.
     history_loading: bool,
+    /// Items answered or dismissed here whose server reply has not landed, as they were on the
+    /// open lane, so a rejection can put them back.
+    closing: Vec<Item>,
     /// The terminal granted the kitty flags, so Ctrl+number jumps actually arrive.
     kitty: bool,
     filter: String,
@@ -125,6 +130,7 @@ impl App {
             history_cursor: None,
             history_end: false,
             history_loading: false,
+            closing: Vec::new(),
             kitty: false,
             filter: String::new(),
             check_sel: 0,
@@ -174,6 +180,7 @@ impl App {
         }
         let (pending, requests) = items
             .into_iter()
+            .filter(|item| !self.closing.iter().any(|c| c.id == item.id))
             .partition(|item| item.pending_at.is_some());
         self.set_pane_items(Tab::Requests, requests);
         self.set_pane_items(Tab::Pending, pending);
@@ -212,8 +219,20 @@ impl App {
     /// are ids already held, because a worker that predates paging ignores the cursor and replays
     /// the whole table; a page that adds nothing is then how we learn there is nothing older.
     /// The server returns newest-first, so the last row of the page is the oldest.
-    pub fn add_history(&mut self, page: Vec<Item>, end: bool) {
+    pub fn add_history(&mut self, page: Vec<Item>, end: bool, head: bool) {
         self.history_loading = false;
+        if head && self.history_cursor.is_some() {
+            let mut fresh = Vec::new();
+            for i in page.into_iter().filter(|i| i.status != "open") {
+                match self.history.items.iter_mut().find(|h| h.id == i.id) {
+                    Some(row) if row.version <= i.version => *row = i,
+                    Some(_) => {}
+                    None => fresh.push(i),
+                }
+            }
+            self.prepend_history(fresh);
+            return;
+        }
         if let Some(last) = page.last() {
             self.history_cursor = Some(last.created_at.clone());
         }
@@ -226,6 +245,102 @@ impl App {
         }
         self.history_end = end || self.history.items.len() == before;
         self.clamp_of(Tab::History);
+    }
+
+    /// Puts closed items on top of history. Someone reading further down keeps the same row
+    /// selected; someone at the top sees the newest.
+    fn prepend_history(&mut self, rows: Vec<Item>) {
+        let rows = rows
+            .into_iter()
+            .filter(|r| !self.history.items.iter().any(|h| h.id == r.id))
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return;
+        }
+        let keep = (self.history.selected > 0)
+            .then(|| {
+                self.visible_of(Tab::History)
+                    .get(self.history.selected)
+                    .map(|i| i.id.clone())
+            })
+            .flatten();
+        self.history.items.splice(0..0, rows);
+        if let Some(pos) = keep.and_then(|id| {
+            self.visible_of(Tab::History)
+                .iter()
+                .position(|i| i.id == id)
+        }) {
+            self.history.selected = pos;
+        }
+    }
+
+    /// Moves an answered or dismissed item from the open lane to the top of history before the
+    /// server confirms; `close_failed` undoes it.
+    fn begin_close(&mut self, action: &Action) {
+        let (id, resolve, choice, text) = match action {
+            Action::Resolve { id, choice, text } => (id, true, choice, text),
+            Action::Dismiss(id) => (id, false, &None, &None),
+            _ => return,
+        };
+        let Some(original) = self
+            .requests
+            .items
+            .iter()
+            .chain(&self.pending.items)
+            .find(|i| &i.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut closed = original.clone();
+        closed.status = if resolve && !original.is_fyi() {
+            "resolved"
+        } else {
+            "dismissed"
+        }
+        .into();
+        if resolve {
+            if original.is_fyi() {
+                closed.seen_at = Some(now.clone());
+            }
+            closed.response_choice = choice.clone();
+            closed.response_text = text.clone();
+            closed.response_by = Some("cli".into());
+        }
+        closed.resolved_at = Some(now);
+        self.requests.items.retain(|i| &i.id != id);
+        self.clamp_of(Tab::Requests);
+        self.pending.items.retain(|i| &i.id != id);
+        self.clamp_of(Tab::Pending);
+        self.prepend_history(vec![closed]);
+        self.closing.push(original);
+    }
+
+    /// The server refused to close `id`: it goes back to the open lane and leaves history.
+    pub fn close_failed(&mut self, id: &str, error: String) {
+        if let Some(pos) = self.closing.iter().position(|c| c.id == id) {
+            let original = self.closing.remove(pos);
+            self.history
+                .items
+                .retain(|h| h.id != id || h.version > original.version);
+            self.clamp_of(Tab::History);
+            let tab = if original.pending_at.is_some() {
+                Tab::Pending
+            } else {
+                Tab::Requests
+            };
+            let pane = match tab {
+                Tab::Pending => &mut self.pending,
+                _ => &mut self.requests,
+            };
+            if !pane.items.iter().any(|i| i.id == id) {
+                pane.items.insert(0, original);
+                self.clamp_of(tab);
+            }
+        }
+        self.set_busy(false);
+        self.set_status(error);
     }
 
     /// Throws away the history pane so the next load starts from the newest page again.
@@ -371,6 +486,10 @@ impl App {
     }
 
     fn reconcile_item(&mut self, item: Item) {
+        if item.status != "open" {
+            self.closing.retain(|c| c.id != item.id);
+            self.prepend_history(vec![item.clone()]);
+        }
         if let Some(row) = self
             .history
             .items
@@ -437,7 +556,17 @@ impl App {
         self.check_sel = 0;
         self.scroll = 0;
         self.focus = Focus::List;
-        self.load_more()
+        self.refresh_history().or_else(|| self.load_more())
+    }
+
+    /// Re-reads the newest history page each time the tab is shown, so items closed elsewhere
+    /// (the phone, another terminal) appear without Shift-R.
+    fn refresh_history(&mut self) -> Option<Action> {
+        if self.tab != Tab::History || self.history_loading || self.history_cursor.is_none() {
+            return None;
+        }
+        self.history_loading = true;
+        Some(Action::RefreshHistory)
     }
 
     /// Asks for the next history page when the tab is empty or the cursor nears the bottom.
@@ -447,7 +576,7 @@ impl App {
             return None;
         }
         let n = self.visible().len();
-        if n != 0 && self.pane().selected + 3 < n {
+        if self.history_cursor.is_some() && n != 0 && self.pane().selected + 3 < n {
             return None;
         }
         self.history_loading = true;
@@ -458,6 +587,14 @@ impl App {
 
     /// Translates a key press into an Action. Returns None when only internal state changed.
     pub fn handle(&mut self, key: KeyEvent) -> Option<Action> {
+        let action = self.handle_key(key);
+        if let Some(action) = &action {
+            self.begin_close(action);
+        }
+        action
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         if matches!(self.mode, Mode::Filter) {
             match key.code {
                 KeyCode::Esc => {
@@ -693,6 +830,7 @@ enum Job {
     ReloadItem(String),
     History {
         before: Option<String>,
+        head: bool,
     },
     Resolve {
         id: String,
@@ -722,8 +860,14 @@ enum Msg {
     History {
         items: Vec<Item>,
         end: bool,
+        head: bool,
     },
     Failed(String),
+    /// Resolve or dismiss was refused; the optimistic close is rolled back.
+    CloseFailed {
+        id: String,
+        error: String,
+    },
     /// A push arrived; `fresh` is true for new items (not closed/updated notices).
     Push {
         fresh: bool,
@@ -745,10 +889,14 @@ fn mark_seen(client: &Client, id: &str, version: u64, tx: &mpsc::Sender<Msg>) {
     });
 }
 
-fn dismiss(client: &Client, id: &str, tx: &mpsc::Sender<Msg>) -> Result<()> {
-    let item = client.dismiss(id)?;
-    let _ = tx.send(Msg::Item(Box::new(item)));
-    Ok(())
+fn send_closed(id: String, result: Result<Item>, tx: &mpsc::Sender<Msg>) {
+    let _ = tx.send(match result {
+        Ok(item) => Msg::Item(Box::new(item)),
+        Err(error) => Msg::CloseFailed {
+            id,
+            error: format!("{error}"),
+        },
+    });
 }
 
 fn refresh_items(app: &mut App, items: Vec<Item>, jobs: &mpsc::Sender<Job>) {
@@ -791,11 +939,12 @@ pub fn run(silent: bool) -> Result<i32> {
             }
             // History short-circuits: every other job ends by re-reading the open queue, and a
             // page of closed items has no reason to pay for that.
-            if let Job::History { before } = job {
+            if let Job::History { before, head } = job {
                 let _ = net_tx.send(match client.page(HISTORY_PAGE, before.as_deref()) {
                     Ok(items) => Msg::History {
                         end: items.len() < HISTORY_PAGE,
                         items,
+                        head,
                     },
                     Err(e) => Msg::Failed(format!("history failed: {e}")),
                 });
@@ -804,12 +953,16 @@ pub fn run(silent: bool) -> Result<i32> {
             let outcome = match job {
                 Job::Refresh => Ok(()),
                 Job::SetPending { id, pending } => client.set_pending(&id, pending).map(|_| ()),
-                Job::Resolve { id, choice, text } => client
-                    .resolve(&id, &Resolution { choice, text })
-                    .map(|item| {
-                        let _ = net_tx.send(Msg::Item(Box::new(item)));
-                    }),
-                Job::Dismiss(id) => dismiss(&client, &id, &net_tx),
+                Job::Resolve { id, choice, text } => {
+                    let result = client.resolve(&id, &Resolution { choice, text });
+                    send_closed(id, result, &net_tx);
+                    Ok(())
+                }
+                Job::Dismiss(id) => {
+                    let result = client.dismiss(&id);
+                    send_closed(id, result, &net_tx);
+                    Ok(())
+                }
                 Job::Seen { id, version } => {
                     mark_seen(&client, &id, version, &net_tx);
                     Ok(())
@@ -903,10 +1056,11 @@ fn event_loop(
                     app.set_connection_status("live".into());
                 }
                 Msg::Seen { item, error } => app.seen_result(item.map(|item| *item), error),
-                Msg::History { items, end } => {
-                    app.add_history(items, end);
+                Msg::History { items, end, head } => {
+                    app.add_history(items, end, head);
                     app.set_busy(false);
                 }
+                Msg::CloseFailed { id, error } => app.close_failed(&id, error),
                 Msg::Failed(e) => {
                     app.set_busy(false);
                     app.history_failed();
@@ -957,7 +1111,14 @@ fn event_loop(
         let job = match action {
             Action::Quit => return Ok(()),
             Action::Refresh => Job::Refresh,
-            Action::LoadHistory { before } => Job::History { before },
+            Action::LoadHistory { before } => Job::History {
+                before,
+                head: false,
+            },
+            Action::RefreshHistory => Job::History {
+                before: None,
+                head: true,
+            },
             Action::Resolve { id, choice, text } => Job::Resolve { id, choice, text },
             Action::Dismiss(id) => Job::Dismiss(id),
             Action::SetPending { id, pending } => Job::SetPending { id, pending },
@@ -1134,7 +1295,7 @@ mod tests {
                 i.status = "dismissed".into();
                 i.seen_at = Some("2026-09-29T12:00:00Z".into());
                 a.tab = Tab::History;
-                a.add_history(vec![i.clone()], true);
+                a.add_history(vec![i.clone()], true, false);
             } else {
                 a.set_items(vec![i.clone()]);
             }
@@ -1169,7 +1330,7 @@ mod tests {
         i.status = "dismissed".into();
         i.seen_at = Some("2026-09-29T12:00:00Z".into());
         a.tab = Tab::History;
-        a.add_history(vec![i.clone()], true);
+        a.add_history(vec![i.clone()], true, false);
         let (tx, rx) = mpsc::channel();
         refresh_items(&mut a, vec![], &tx);
         assert!(matches!(rx.try_recv(), Ok(Job::ReloadItem(id)) if id == i.id));
@@ -1189,14 +1350,17 @@ mod tests {
         for open in [key('m'), KeyEvent::from(KeyCode::Enter)] {
             let mut a = App::new("host".into());
             a.set_items(vec![item("first", "open", &[], ""), fyi()]);
-            assert_eq!(a.handle(key('j')), None);
+            assert_eq!(a.handle_key(key('j')), None);
             for c in ['1', '2', '3', ' '] {
-                assert_eq!(a.handle(key(c)), None);
+                assert_eq!(a.handle_key(key(c)), None);
                 assert_eq!(a.mode, Mode::Normal);
             }
-            assert_eq!(a.handle(key('d')), Some(Action::Dismiss("news1".into())));
             assert_eq!(
-                a.handle(open),
+                a.handle_key(key('d')),
+                Some(Action::Dismiss("news1".into()))
+            );
+            assert_eq!(
+                a.handle_key(open),
                 Some(Action::Seen {
                     id: "news1".into(),
                     version: 7
@@ -1347,7 +1511,8 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            dismiss(&Client::new(&cfg).unwrap(), "news1", &tx).unwrap();
+            let client = Client::new(&cfg).unwrap();
+            send_closed("news1".into(), client.dismiss("news1"), &tx);
         })
         .join()
         .unwrap();
@@ -1419,7 +1584,7 @@ mod tests {
         let mut seen = fyi();
         seen.status = "dismissed".into();
         seen.seen_at = Some("2026-09-08T12:00:00Z".into());
-        a.add_history(vec![seen], true);
+        a.add_history(vec![seen], true, false);
         assert_eq!(a.handle(KeyEvent::from(KeyCode::Enter)), None);
         assert!(!a.reader);
         assert_eq!(a.handle(key('m')), None);
@@ -1496,44 +1661,44 @@ mod tests {
     fn number_keys_pick_choices_on_open_items_only() {
         let mut a = app();
         assert_eq!(
-            a.handle(key('2')),
+            a.handle_key(key('2')),
             Some(Action::Resolve {
                 id: "aaa".into(),
                 choice: Some("no".into()),
                 text: None
             })
         );
-        assert_eq!(a.handle(key('3')), None, "no third choice");
-        a.handle(key('j'));
-        assert_eq!(a.handle(key('1')), None, "closed item is inert");
-        assert_eq!(a.handle(key('d')), None);
+        assert_eq!(a.handle_key(key('3')), None, "no third choice");
+        a.handle_key(key('j'));
+        assert_eq!(a.handle_key(key('1')), None, "closed item is inert");
+        assert_eq!(a.handle_key(key('d')), None);
     }
 
     #[test]
     fn enter_marks_done_when_no_choices_and_reply_mode_collects_text() {
         let mut a = app();
-        a.handle(key('j'));
-        a.handle(key('j'));
+        a.handle_key(key('j'));
+        a.handle_key(key('j'));
         assert_eq!(
-            a.handle(KeyEvent::from(KeyCode::Enter)),
+            a.handle_key(KeyEvent::from(KeyCode::Enter)),
             Some(Action::Resolve {
                 id: "ccc".into(),
                 choice: None,
                 text: None
             })
         );
-        assert_eq!(a.handle(key('r')), None);
+        assert_eq!(a.handle_key(key('r')), None);
         for c in "go B ".chars() {
-            a.handle(key(c));
+            a.handle_key(key(c));
         }
-        assert_eq!(a.handle(KeyEvent::from(KeyCode::Backspace)), None);
+        assert_eq!(a.handle_key(KeyEvent::from(KeyCode::Backspace)), None);
         assert_eq!(
-            a.handle(key('q')),
+            a.handle_key(key('q')),
             None,
             "typing q in reply mode must not quit"
         );
         assert_eq!(
-            a.handle(KeyEvent::from(KeyCode::Enter)),
+            a.handle_key(KeyEvent::from(KeyCode::Enter)),
             Some(Action::Resolve {
                 id: "ccc".into(),
                 choice: None,
@@ -1705,26 +1870,26 @@ mod tests {
             let mut other = item("other", "open", &[], "");
             other.source_host = "elsewhere".into();
             a.set_items(vec![target, other]);
-            a.handle(key('j'));
-            a.handle(key('/'));
+            a.handle_key(key('j'));
+            a.handle_key(key('/'));
             for c in query.chars() {
-                a.handle(key(c));
+                a.handle_key(key(c));
             }
             assert_eq!(a.visible().len(), 1, "query: {query}");
             assert_eq!(a.current().unwrap().id, "match", "query: {query}");
-            a.handle(KeyEvent::from(KeyCode::Enter));
+            a.handle_key(KeyEvent::from(KeyCode::Enter));
             assert_eq!(
-                a.handle(key('1')),
+                a.handle_key(key('1')),
                 Some(Action::Resolve {
                     id: "match".into(),
                     choice: Some("yes".into()),
                     text: None,
                 })
             );
-            a.handle(key('/'));
-            a.handle(key('z'));
+            a.handle_key(key('/'));
+            a.handle_key(key('z'));
             assert!(a.current().is_none());
-            a.handle(KeyEvent::from(KeyCode::Esc));
+            a.handle_key(KeyEvent::from(KeyCode::Esc));
             assert_eq!(a.visible().len(), 2);
         }
     }
@@ -1738,29 +1903,29 @@ mod tests {
         beta.name = "1:beta".into();
         a.set_items(vec![alpha, beta]);
 
-        assert_eq!(a.handle(key('/')), None);
+        assert_eq!(a.handle_key(key('/')), None);
         for c in "beta".chars() {
-            a.handle(key(c));
+            a.handle_key(key(c));
         }
         assert_eq!(a.visible().len(), 1);
         assert_eq!(a.current().unwrap().id, "bbb");
         assert_eq!(
-            a.handle(key('q')),
+            a.handle_key(key('q')),
             None,
             "typing q while filtering must not quit"
         );
-        a.handle(KeyEvent::from(KeyCode::Backspace));
+        a.handle_key(KeyEvent::from(KeyCode::Backspace));
 
-        a.handle(KeyEvent::from(KeyCode::Enter));
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(a.visible().len(), 1, "Enter keeps the filter");
         assert_eq!(
-            a.handle(key('d')),
+            a.handle_key(key('d')),
             Some(Action::Dismiss("bbb".into())),
             "actions target the filtered item"
         );
 
-        a.handle(key('/'));
-        a.handle(KeyEvent::from(KeyCode::Esc));
+        a.handle_key(key('/'));
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
         assert_eq!(
             a.visible().len(),
             2,
@@ -1820,6 +1985,141 @@ mod tests {
         i
     }
 
+    fn history_ids(a: &App) -> Vec<&str> {
+        a.history.items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn answering_moves_the_item_to_the_top_of_history_before_the_server_replies() {
+        let mut a = app();
+        a.handle(ctrl('3'));
+        a.add_history(vec![closed("old", "resolved", 60)], true, false);
+        a.handle(ctrl('1'));
+        assert!(matches!(a.handle(key('2')), Some(Action::Resolve { .. })));
+        assert!(a.requests.items.iter().all(|i| i.id != "aaa"));
+        assert_eq!(history_ids(&a), ["aaa", "old"]);
+        let top = &a.history.items[0];
+        assert_eq!(top.status, "resolved");
+        assert_eq!(top.response_choice.as_deref(), Some("no"));
+
+        a.set_items(vec![
+            item("aaa", "open", &["yes", "no"], ""),
+            item("ccc", "open", &[], ""),
+        ]);
+        assert!(
+            a.requests.items.iter().all(|i| i.id != "aaa"),
+            "a poll that raced the answer must not bring it back"
+        );
+
+        let mut canonical = item("aaa", "resolved", &["yes", "no"], "");
+        canonical.response_choice = Some("no".into());
+        canonical.response_by = Some("cli".into());
+        canonical.version = 1;
+        a.reconcile_item(canonical);
+        assert_eq!(history_ids(&a), ["aaa", "old"]);
+        assert_eq!(a.history.items[0].version, 1);
+        a.set_items(vec![item("aaa", "open", &["yes", "no"], "")]);
+        assert!(
+            a.requests.items.iter().any(|i| i.id == "aaa"),
+            "once confirmed the server is the source of truth again"
+        );
+    }
+
+    #[test]
+    fn a_rejected_answer_returns_to_the_queue_and_leaves_history() {
+        let mut a = app();
+        assert_eq!(a.handle(key('d')), Some(Action::Dismiss("aaa".into())));
+        assert_eq!(history_ids(&a), ["aaa"]);
+        a.close_failed("aaa", "409 conflict".into());
+        assert!(history_ids(&a).is_empty());
+        assert_eq!(a.requests.items[0].id, "aaa");
+        assert_eq!(a.requests.items[0].status, "open");
+        assert_eq!(a.status, "409 conflict");
+    }
+
+    #[test]
+    fn a_reply_to_an_fyi_shows_as_replied_in_history() {
+        let mut a = App::new("host".into());
+        a.set_items(vec![fyi()]);
+        a.handle(key('r'));
+        for c in "ok".chars() {
+            a.handle(key(c));
+        }
+        a.handle(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(a.history.items[0].status_label(), "Replied");
+        assert_eq!(a.history.items[0].response_text.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn showing_history_again_merges_the_newest_page_without_moving_the_reader() {
+        let mut a = app();
+        a.handle(ctrl('3'));
+        let page: Vec<Item> = (0..10)
+            .map(|n| closed(&format!("h{n}"), "resolved", 10 + n))
+            .collect();
+        a.add_history(page, false, false);
+        for _ in 0..4 {
+            a.handle(key('j'));
+        }
+        assert_eq!(a.current().unwrap().id, "h4");
+        a.handle(ctrl('1'));
+        assert_eq!(a.handle(ctrl('3')), Some(Action::RefreshHistory));
+        assert_eq!(a.handle(ctrl('3')), None, "already on history");
+        let mut updated = closed("h0", "resolved", 10);
+        updated.version = 5;
+        a.add_history(
+            vec![
+                closed("phone", "dismissed", 1),
+                updated,
+                closed("h1", "resolved", 11),
+            ],
+            false,
+            true,
+        );
+        assert_eq!(&history_ids(&a)[..3], ["phone", "h0", "h1"]);
+        assert_eq!(
+            a.history.items.len(),
+            11,
+            "merged by id, nothing duplicated"
+        );
+        assert_eq!(a.history.items[1].version, 5);
+        assert_eq!(a.current().unwrap().id, "h4", "the selected row stays put");
+        assert_eq!(
+            a.history_cursor.as_deref(),
+            Some(a.history.items.last().unwrap().created_at.as_str()),
+            "paging still continues from the oldest row"
+        );
+    }
+
+    #[test]
+    fn showing_history_at_the_top_reveals_the_newest_item() {
+        let mut a = app();
+        a.handle(ctrl('3'));
+        a.add_history(vec![closed("h0", "resolved", 10)], false, false);
+        a.handle(ctrl('1'));
+        assert_eq!(a.handle(ctrl('3')), Some(Action::RefreshHistory));
+        a.add_history(vec![closed("phone", "dismissed", 1)], false, true);
+        assert_eq!(a.current().unwrap().id, "phone");
+    }
+
+    #[test]
+    fn the_open_queue_poll_never_reorders_history() {
+        let mut a = app();
+        a.handle(ctrl('3'));
+        a.add_history(
+            vec![closed("r1", "resolved", 2), closed("r2", "dismissed", 3)],
+            true,
+            false,
+        );
+        a.handle(key('j'));
+        a.set_items(vec![
+            item("new", "open", &[], ""),
+            closed("r1", "resolved", 2),
+        ]);
+        assert_eq!(history_ids(&a), ["r1", "r2"]);
+        assert_eq!(a.history.selected, 1);
+    }
+
     #[test]
     fn tabs_switch_with_h_l_and_ctrl_digits() {
         let mut a = app();
@@ -1877,6 +2177,7 @@ mod tests {
                 closed("exp", "expired", 5),
             ],
             true,
+            false,
         );
         let ids: Vec<&str> = a.history.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["res", "dis", "ret", "exp"], "the open row is dropped");
@@ -1888,7 +2189,11 @@ mod tests {
         // The page ends on an open row, which history drops. The cursor must still advance past
         // it, or the next request asks for the same page forever.
         let tail = closed("op1", "open", 9);
-        a.add_history(vec![closed("res", "resolved", 2), tail.clone()], false);
+        a.add_history(
+            vec![closed("res", "resolved", 2), tail.clone()],
+            false,
+            false,
+        );
         assert_eq!(a.history.items.len(), 1, "the open tail is not kept");
         assert_eq!(
             a.history_cursor.as_deref(),
@@ -1917,10 +2222,10 @@ mod tests {
         let mut a = app();
         a.handle(ctrl('3'));
         let page = vec![closed("res", "resolved", 2)];
-        a.add_history(page.clone(), false);
+        a.add_history(page.clone(), false, false);
         assert!(!a.history_end);
         // a worker that predates paging ignores the cursor and replays the same rows
-        a.add_history(page, false);
+        a.add_history(page, false, false);
         assert!(
             a.history_end,
             "a page that adds nothing means nothing older"
@@ -1935,7 +2240,7 @@ mod tests {
         let page: Vec<Item> = (0..HISTORY_PAGE)
             .map(|n| closed(&format!("i{n:03}"), "resolved", n as i64 + 1))
             .collect();
-        a.add_history(page, false);
+        a.add_history(page, false, false);
         for _ in 0..46 {
             assert_eq!(a.handle(key('j')), None, "still far from the bottom");
         }
@@ -1951,7 +2256,7 @@ mod tests {
     fn history_items_are_inert() {
         let mut a = app();
         a.handle(ctrl('3'));
-        a.add_history(vec![closed("res", "resolved", 2)], true);
+        a.add_history(vec![closed("res", "resolved", 2)], true, false);
         for k in ['1', 'd', 'r', ' '] {
             assert_eq!(
                 a.handle(key(k)),
@@ -1971,6 +2276,7 @@ mod tests {
         a.add_history(
             vec![closed("r1", "resolved", 2), closed("r2", "dismissed", 3)],
             true,
+            false,
         );
         a.handle(key('j'));
         assert_eq!(a.history.selected, 1);
@@ -1987,6 +2293,7 @@ mod tests {
         a.add_history(
             vec![closed("r1", "resolved", 2), closed("r2", "dismissed", 3)],
             true,
+            false,
         );
         a.handle(key('j'));
         a.set_items(vec![item("new", "open", &[], "")]);
@@ -1997,7 +2304,7 @@ mod tests {
     #[test]
     fn the_filter_applies_to_the_active_tab_only() {
         let mut a = app();
-        a.add_history(vec![closed("r1", "resolved", 2)], true);
+        a.add_history(vec![closed("r1", "resolved", 2)], true, false);
         a.handle(key('/'));
         a.handle(key('t'));
         assert_eq!(

@@ -71,6 +71,74 @@ class HistoryViewModelTest {
         reconciler.close()
     }
 
+    @Test fun `showing history again merges the newest page above rows already paged in`() = runTest {
+        val api = FakeApi()
+        val repo = DefaultItemRepository(MemoryStorage(), { api }, FakeCredentials(), backgroundScope, fixedClock)
+        repo.refresh()
+        val older = item("older", StatusDto.RESOLVED).copy(resolvedAt = "2026-09-03T11:00:00Z")
+        var reads = 0
+        api.historyRead = { _, cursor ->
+            reads++
+            if (cursor == "page2") HistoryPageDto(listOf(older), "page3")
+            else HistoryPageDto(listOf(item("newest", StatusDto.RESOLVED)), "page2")
+        }
+        val vm = HistoryViewModel(repo)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        vm.setVisible(true); runCurrent()
+        assertEquals("the initial load already is the newest page", 1, reads)
+        vm.loadMore(); runCurrent()
+        assertEquals(listOf("newest", "older"), vm.state.value.items.map { it.id })
+        vm.setVisible(false)
+        api.historyRead = { _, cursor ->
+            reads++
+            assertNull(cursor)
+            HistoryPageDto(listOf(item("phone", StatusDto.DISMISSED).copy(resolvedAt = "2026-09-04T11:30:00Z"), item("newest", StatusDto.RESOLVED)), "page2")
+        }
+        vm.setVisible(true); runCurrent()
+        assertEquals(3, reads)
+        assertEquals(listOf("phone", "newest", "older"), vm.state.value.items.map { it.id })
+        assertEquals("paging continues past the rows already loaded", "page3", vm.state.value.nextCursor)
+    }
+
+    @Test fun `open queue reconciliation while reading history keeps older pages`() = runTest {
+        val api = FakeApi()
+        val repo = DefaultItemRepository(MemoryStorage(), { api }, FakeCredentials(), backgroundScope, fixedClock)
+        repo.refresh()
+        val completions = MutableStateFlow(0L)
+        api.historyRead = { _, cursor ->
+            if (cursor == null) HistoryPageDto(listOf(item("newest", StatusDto.RESOLVED)), "page2")
+            else HistoryPageDto(listOf(item("older", StatusDto.RESOLVED).copy(resolvedAt = "2026-09-03T11:00:00Z")), null)
+        }
+        val vm = HistoryViewModel(repo, completions)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        vm.setVisible(true); runCurrent()
+        vm.loadMore(); runCurrent()
+        completions.value++; runCurrent()
+        assertEquals(listOf("newest", "older"), vm.state.value.items.map { it.id })
+        assertNull(vm.state.value.nextCursor)
+    }
+
+    @Test fun `answering puts the item on top of visible history and a rejection takes it back`() = runTest {
+        val api = FakeApi()
+        val repo = DefaultItemRepository(MemoryStorage(), { api }, FakeCredentials(), backgroundScope, fixedClock)
+        repo.refresh()
+        api.historyRead = { _, _ -> HistoryPageDto(listOf(item("old", StatusDto.RESOLVED).copy(resolvedAt = "2026-09-03T11:00:00Z")), null) }
+        val vm = HistoryViewModel(repo)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.state.collect() }
+        vm.setVisible(true); runCurrent()
+        val release = CompletableDeferred<Unit>()
+        api.beforeWrite = { release.await() }
+        api.writeError = ApiError.Validation(null)
+        val answer = async { repo.answer("a", FinalAnswer.Choice("done")) }
+        runCurrent()
+        assertEquals(listOf("a", "old"), vm.state.value.items.map { it.id })
+        assertTrue(repo.openItems.first().isEmpty())
+        release.complete(Unit)
+        assertFalse(answer.await()); runCurrent()
+        assertEquals(listOf("old"), vm.state.value.items.map { it.id })
+        assertEquals(listOf("a"), repo.openItems.first().map { it.id })
+    }
+
     @Test fun `new offline queries and filters search all cached closed rows with incomplete label`() = runTest {
         val storage = MemoryStorage()
         val api = FakeApi()

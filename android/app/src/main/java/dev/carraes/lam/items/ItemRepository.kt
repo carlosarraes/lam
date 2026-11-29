@@ -31,7 +31,8 @@ interface ItemRepository {
     suspend fun refreshItem(id: String): Boolean
     suspend fun markSeen(id: String, version: Long): Boolean
     suspend fun setPending(id: String, pending: Boolean): Boolean
-    suspend fun refreshHistory(query: HistoryQuery = HistoryQuery(), cursor: String? = null): HistoryResult
+    /** `merge` adds the newest page on top of what is cached instead of replacing it. */
+    suspend fun refreshHistory(query: HistoryQuery = HistoryQuery(), cursor: String? = null, merge: Boolean = false): HistoryResult
     suspend fun answer(id: String, answer: FinalAnswer): Boolean
     suspend fun setCheck(id: String, index: Int, done: Boolean): Boolean
     suspend fun unpair()
