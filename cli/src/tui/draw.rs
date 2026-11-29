@@ -261,15 +261,16 @@ impl App {
                     ),
                     _ => ("raised", age(&i.created_at)),
                 };
-                let mut lines = vec![Line::from(Span::styled(
+                let mut head = origin(i);
+                head.push(Span::styled(
                     format!(
-                        "{} · {}{} · {when} {stamp} ago",
-                        origin(i),
+                        " · {}{} · {when} {stamp} ago",
                         if i.is_fyi() { "FYI · " } else { "" },
                         i.priority_label()
                     ),
                     META,
-                ))];
+                ));
+                let mut lines = vec![Line::from(head)];
                 // Keep the canonical answer visible in history's fixed-height detail pane.
                 if let Some(answer) = i.response_choice.as_deref().or(i.response_text.as_deref()) {
                     lines.push(Line::from(Span::styled(
@@ -489,18 +490,43 @@ pub(super) fn source(i: &Item) -> String {
     .join(":")
 }
 
-/// Who is asking and from where, for the detail pane: name, machine label, project.
-pub(super) fn origin(i: &Item) -> String {
-    [
-        i.name.as_str(),
-        crate::machine::label(&i.source_host),
-        i.source_project.as_str(),
-    ]
-    .iter()
-    .filter(|s| !s.is_empty())
-    .cloned()
-    .collect::<Vec<_>>()
-    .join(" · ")
+fn machine_style(source_host: &str) -> Style {
+    crate::machine::tag(source_host).map_or(DIM, |(_, color)| Style::new().fg(color))
+}
+
+/// Who is asking and from where, for the detail pane: name, machine label (in its color), project.
+pub(super) fn origin(i: &Item) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (text, style) in [
+        (i.name.as_str(), META),
+        (
+            crate::machine::label(&i.source_host),
+            machine_style(&i.source_host),
+        ),
+        (i.source_project.as_str(), META),
+    ] {
+        if text.is_empty() {
+            continue;
+        }
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", META));
+        }
+        spans.push(Span::styled(text.to_string(), style));
+    }
+    spans
+}
+
+/// The machine column: a known machine's tag in its color, an unknown host as stored, dimmed.
+fn machine_tag(i: &Item, width: usize) -> Span<'static> {
+    let text = crate::machine::tag(&i.source_host).map_or(i.source_host.as_str(), |(t, _)| t);
+    Span::styled(
+        if width == 0 {
+            String::new()
+        } else {
+            format!("{} ", column(text, width - 1))
+        },
+        machine_style(&i.source_host),
+    )
 }
 
 /// Compact relative age like `2m`, `1h`, `3d` from an RFC 3339 timestamp.
@@ -571,10 +597,12 @@ pub(super) fn outcome(i: &Item) -> (&'static str, Style, String) {
     }
 }
 
-/// Columns a row spends on everything but the title: gutter, id, agent, then the outcome (history
-/// only) and the age. The title takes what is left, so the right-hand columns always survive.
-const HISTORY_FIXED: usize = 2 + 7 + 21 + 17 + 5;
-const REQUESTS_FIXED: usize = 2 + 7 + 21 + 5;
+/// Columns a row spends on everything but the title: gutter, machine tag, id, agent, then the
+/// outcome (history only) and the age. The title takes what is left, so the right-hand columns
+/// always survive.
+const TAG_W: usize = 10;
+const HISTORY_FIXED: usize = 2 + TAG_W + 7 + 21 + 17 + 5;
+const REQUESTS_FIXED: usize = 2 + TAG_W + 7 + 21 + 5;
 
 /// Fit a queue column in terminal cells, including wide characters and the ellipsis.
 fn column(text: &str, width: usize) -> String {
@@ -618,6 +646,7 @@ fn row(i: &Item, tab: Tab, width: u16) -> Line<'_> {
         let title_w = (width as usize).saturating_sub(HISTORY_FIXED).max(10);
         return Line::from(vec![
             Span::styled("▍ ", style),
+            machine_tag(i, TAG_W),
             Span::styled(format!("{:<6} ", i.id), META),
             Span::styled(format!("{:<20} ", source(i)), LINK),
             Span::styled(
@@ -663,9 +692,13 @@ fn row(i: &Item, tab: Tab, width: u16) -> Line<'_> {
     };
     // Reader-width rows keep the title and signal; metadata returns when it fits.
     let metadata = width as usize >= REQUESTS_FIXED + signal_w + 10;
-    let fixed = if metadata { REQUESTS_FIXED } else { 2 };
+    let tag_w = TAG_W.min((width as usize).saturating_sub(2 + signal_w));
+    let fixed = if metadata { REQUESTS_FIXED } else { 2 + tag_w };
     let title_w = (width as usize).saturating_sub(fixed + signal_w);
-    let mut spans = vec![Span::styled(column("▍ ", 2.min(width as usize)), gutter)];
+    let mut spans = vec![
+        Span::styled(column("▍ ", 2.min(width as usize)), gutter),
+        machine_tag(i, tag_w),
+    ];
     if metadata {
         spans.push(Span::styled(
             format!("{} ", column(&i.id, 6)),
@@ -763,6 +796,78 @@ mod tests {
         assert_eq!(source(&i), "mbp · mondrio:lam");
         i.source_host = "old-box".into();
         assert_eq!(source(&i), "old-box:lam");
+    }
+
+    #[test]
+    fn a_requests_row_starts_with_the_colored_machine_tag() {
+        let mut i = item("lim01", "open", &[], "");
+        i.source_host = "Carloss-MacBook-Air.local".into();
+        let mut a = App::new("host".into());
+        a.set_items(vec![i]);
+        let buf = render(&a, 120, 24);
+        let y = (0..buf.area.height)
+            .find(|&y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("lim01")
+            })
+            .unwrap();
+        let x = (0..buf.area.width)
+            .find(|&x| buf[(x, y)].symbol() == "▍")
+            .unwrap()
+            + 2;
+        let tag: String = (x..x + 7).map(|x| buf[(x, y)].symbol()).collect();
+        assert_eq!(tag, "[limit]");
+        assert!((x..x + 7).all(|x| buf[(x, y)].fg == Color::LightMagenta));
+    }
+
+    #[test]
+    fn every_row_leads_with_the_machine_tag_in_its_color() {
+        let cases = [
+            ("mbp", "[mondrio]", Color::LightGreen),
+            ("Carloss-MacBook-Pro.local", "[mondrio]", Color::LightGreen),
+            ("mac", "[limit]", Color::LightMagenta),
+            ("Carloss-MacBook-Air.local", "[limit]", Color::LightMagenta),
+            ("zapsign", "[zapsign]", Color::LightBlue),
+            ("carraes", "[carraes]", Color::White),
+            ("archlinux", "[carraes]", Color::White),
+        ];
+        for (host, tag, color) in cases {
+            for (status, tab, width) in [
+                ("open", Tab::Requests, 100),
+                ("open", Tab::Requests, 40),
+                ("open", Tab::Pending, 100),
+                ("resolved", Tab::History, 120),
+            ] {
+                let mut i = item("aaa", status, &[], "");
+                i.source_host = host.into();
+                let line = row(&i, tab, width);
+                assert_eq!(line.spans[1].content.trim_end(), tag, "{host} {width}");
+                assert_eq!(line.spans[1].style.fg, Some(color), "{host} {width}");
+                assert!(line.width() <= width as usize, "{host} {width}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_host_is_dimmed_and_cut_to_the_tag_column() {
+        let mut i = item("aaa", "open", &[], "");
+        i.source_host = "a-very-long-buildbox".into();
+        let line = row(&i, Tab::Requests, 100);
+        assert_eq!(line.spans[1].content, "a-very-l… ");
+        assert_eq!(line.spans[1].style, DIM);
+    }
+
+    #[test]
+    fn the_detail_origin_colors_the_machine_label() {
+        let mut i = item("aaa", "open", &[], "");
+        i.source_host = "Carloss-MacBook-Pro.local".into();
+        let machine = origin(&i)
+            .into_iter()
+            .find(|s| s.content == "mbp · mondrio")
+            .unwrap();
+        assert_eq!(machine.style.fg, Some(Color::LightGreen));
     }
 
     #[test]

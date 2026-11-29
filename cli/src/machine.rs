@@ -1,8 +1,11 @@
 use anyhow::{bail, Result};
+use ratatui::style::Color;
 
 struct Machine {
     id: &'static str,
     label: &'static str,
+    tag: &'static str,
+    color: Color,
     aliases: &'static [&'static str],
 }
 
@@ -10,6 +13,8 @@ const MACHINES: &[Machine] = &[
     Machine {
         id: "mbp",
         label: "mbp · mondrio",
+        tag: "[mondrio]",
+        color: Color::LightGreen,
         aliases: &[
             "mbp",
             "macbook pro",
@@ -21,16 +26,22 @@ const MACHINES: &[Machine] = &[
     Machine {
         id: "mac",
         label: "mac · limit",
+        tag: "[limit]",
+        color: Color::LightMagenta,
         aliases: &["mac", "macbook air", "carloss-macbook-air"],
     },
     Machine {
         id: "zapsign",
         label: "zapsign",
+        tag: "[zapsign]",
+        color: Color::LightBlue,
         aliases: &["zapsign"],
     },
     Machine {
         id: "carraes",
         label: "carraes",
+        tag: "[carraes]",
+        color: Color::White,
         aliases: &["carraes", "archlinux", "arch"],
     },
 ];
@@ -56,6 +67,11 @@ fn lookup(raw: &str) -> Option<&'static Machine> {
 /// The friendly label for a stored `source_host`; unknown hosts display as stored.
 pub fn label(source_host: &str) -> &str {
     lookup(source_host).map_or(source_host, |m| m.label)
+}
+
+/// The short list tag and its fixed color for a stored `source_host`; `None` for unknown hosts.
+pub fn tag(source_host: &str) -> Option<(&'static str, Color)> {
+    lookup(source_host).map(|m| (m.tag, m.color))
 }
 
 pub struct Sources {
@@ -174,5 +190,23 @@ mod tests {
         assert_eq!(label("archlinux"), "carraes");
         assert_eq!(label("old-box"), "old-box");
         assert_eq!(label(""), "");
+    }
+
+    #[test]
+    fn tags_have_one_fixed_color_per_machine_including_old_hostnames() {
+        let cases = [
+            ("mbp", "[mondrio]", Color::LightGreen),
+            ("Carloss-MacBook-Pro.local", "[mondrio]", Color::LightGreen),
+            ("mac", "[limit]", Color::LightMagenta),
+            ("Carloss-MacBook-Air.local", "[limit]", Color::LightMagenta),
+            ("zapsign", "[zapsign]", Color::LightBlue),
+            ("carraes", "[carraes]", Color::White),
+            ("archlinux", "[carraes]", Color::White),
+        ];
+        for (raw, want, color) in cases {
+            assert_eq!(tag(raw), Some((want, color)), "{raw}");
+        }
+        assert_eq!(tag("old-box"), None);
+        assert_eq!(tag(""), None);
     }
 }
