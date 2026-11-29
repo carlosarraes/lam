@@ -85,6 +85,7 @@ async fn setup() -> (MockServer, tempfile::TempDir) {
 fn lam(dir: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lam"))
         .env("LAM_CONFIG", dir.path().join("config.toml"))
+        .env("LAM_MACHINE", "carraes")
         .env("XDG_CACHE_HOME", dir.path())
         .env("LAM_NAME", "test:agent")
         .args(args)
@@ -420,6 +421,7 @@ async fn signal_pairing(
 ) -> (std::process::Output, std::time::Duration) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lam"))
         .env("LAM_CONFIG", dir.path().join("config.toml"))
+        .env("LAM_MACHINE", "carraes")
         .env("XDG_CACHE_HOME", dir.path())
         .args(["pair"])
         .stdout(Stdio::piped())
@@ -813,6 +815,7 @@ async fn push_rejects_oversized_fields_locally_with_readable_errors() {
     for (args, expected) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_lam"))
             .env("LAM_CONFIG", dir.path().join("config.toml"))
+            .env("LAM_MACHINE", "carraes")
             .env("XDG_CACHE_HOME", dir.path())
             .env("LAM_NAME", "test:agent")
             .args(args)
@@ -1177,6 +1180,7 @@ async fn push_without_any_name_source_fails_with_guidance() {
     let (_server, dir) = setup().await;
     let out = Command::new(env!("CARGO_BIN_EXE_lam"))
         .env("LAM_CONFIG", dir.path().join("config.toml"))
+        .env("LAM_MACHINE", "carraes")
         .env("XDG_CACHE_HOME", dir.path())
         .env_remove("LAM_NAME")
         .env_remove("TMUX")
@@ -1608,4 +1612,56 @@ async fn device_revoke_deletes_and_confirms_the_returned_revocation() {
         stdout.contains("Revoked: 2026-09-04T12:30:00.000Z"),
         "{stdout}"
     );
+}
+
+fn push_from(dir: &tempfile::TempDir, env: &str, flag: Option<&str>) -> std::process::Output {
+    let mut args = vec!["push", "FYI", "--kind", "fyi"];
+    if let Some(flag) = flag {
+        args.extend(["--machine", flag]);
+    }
+    Command::new(env!("CARGO_BIN_EXE_lam"))
+        .env("LAM_CONFIG", dir.path().join("config.toml"))
+        .env("LAM_MACHINE", env)
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("LAM_NAME", "test:agent")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn push_sends_the_canonical_machine_id_and_flag_beats_env() {
+    let (server, dir) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/items"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(fyi("abc12")))
+        .mount(&server)
+        .await;
+    for (env, flag, want) in [
+        ("Carloss-MacBook-Pro.local", None, "mbp"),
+        ("zapsign", Some("macbook air"), "mac"),
+    ] {
+        let out = push_from(&dir, env, flag);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body["source_host"], want);
+    }
+}
+
+#[tokio::test]
+async fn push_from_an_unknown_machine_fails_before_sending() {
+    let (server, dir) = setup().await;
+    let out = push_from(&dir, "buildbox", None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--machine") && err.contains("zapsign"),
+        "{err}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

@@ -40,6 +40,7 @@ impl Env {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lam"));
         command
             .env("LAM_CONFIG", self.config.path().join("config.toml"))
+            .env("LAM_MACHINE", "carraes")
             .env("LAM_NAME", "test:agent")
             .env("XDG_CACHE_HOME", self.cache.path())
             .env("LAM_PUSH_RETRY_BASE_MS", "10")

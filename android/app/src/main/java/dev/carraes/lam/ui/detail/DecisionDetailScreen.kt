@@ -117,7 +117,7 @@ fun DecisionDetailScreen(
                         Text(item.title, style = MaterialTheme.typography.headlineMedium, modifier = Modifier.semantics { heading() })
                         Text(priorityLabel(item.priority, item.kind), color = if (item.priority == PriorityDto.CRITICAL) Amber else MutedText, style = MaterialTheme.typography.labelLarge)
                         Text(item.agentDisplay, style = MaterialTheme.typography.titleSmall)
-                        Text("${item.sourceHost}:${item.sourceProject}", color = MutedText, style = MaterialTheme.typography.bodySmall)
+                        Text(item.origin, color = MutedText, style = MaterialTheme.typography.bodySmall)
                         Text(formatTime(item.createdAt), color = MutedText, style = MaterialTheme.typography.bodySmall)
                     }
                     if (!item.isFyi) RecommendationCard(item)

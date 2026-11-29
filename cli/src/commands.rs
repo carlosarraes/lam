@@ -45,6 +45,7 @@ pub struct PushArgs {
     pub title: String,
     pub kind: ItemKind,
     pub name: Option<String>,
+    pub machine: Option<String>,
     pub body: String,
     pub priority: String,
     pub choices: Vec<String>,
@@ -180,6 +181,7 @@ pub fn push(a: PushArgs) -> Result<i32> {
     }
     validate_push(&a)?;
     let name = crate::name::resolve(a.name)?;
+    let machine = crate::machine::resolve(a.machine)?;
     let ttl = a
         .ttl
         .as_deref()
@@ -191,7 +193,7 @@ pub fn push(a: PushArgs) -> Result<i32> {
         name,
         title: a.title,
         body: a.body,
-        source_host: hostname::get()?.to_string_lossy().into_owned(),
+        source_host: machine.into(),
         source_project: project_name(),
         priority: if a.priority == "warning" {
             "normal".into()
@@ -484,7 +486,7 @@ fn print_items(items: &[Item], json: bool) -> Result<i32> {
             .or(i.response_text.as_deref())
             .unwrap_or("");
         println!(
-            "{:<6} {:<9} {:<8} {}{:<24} {}{}",
+            "{:<6} {:<9} {:<8} {}{:<24} {:<14} {}{}",
             i.id,
             i.status_label(),
             i.priority_label(),
@@ -494,6 +496,7 @@ fn print_items(items: &[Item], json: bool) -> Result<i32> {
                 String::new()
             },
             src,
+            crate::machine::label(&i.source_host),
             title,
             if answer.is_empty() {
                 String::new()
@@ -533,6 +536,7 @@ pub fn pending_add(
         title,
         kind: ItemKind::Fyi,
         name,
+        machine: None,
         body,
         priority: "normal".into(),
         choices: Vec::new(),

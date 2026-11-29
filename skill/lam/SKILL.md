@@ -23,6 +23,8 @@ These commands require the FYI-capable CLI and Worker. Check `lam push --help` f
 
 Every item carries a name so Carlos can tell concurrent agents apart. Inside tmux, zellij or screen it is inferred as `session:window`. When `lam push` errors with "who is asking?", pass `--name <session:window-ish label>` or export `LAM_NAME` for the run.
 
+Every item also records which machine it came from: `mbp`, `mac`, `zapsign` or `carraes`. It is resolved from `--machine`, then `LAM_MACHINE`, then the hostname (known hostnames and aliases like `macbook pro` map automatically). When `lam push` errors with "unknown machine", pass `--machine <id>` or export `LAM_MACHINE`.
+
 ## How
 
 ```bash

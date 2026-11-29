@@ -7,7 +7,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn item(id: &str, name: &str, status: &str) -> Value {
     json!({
         "id": id, "kind": "request", "name": name, "title": format!("Title {id}"),
-        "body": "", "source_host": "h", "source_project": "p", "priority": "normal",
+        "body": "", "source_host": "Carloss-MacBook-Pro.local", "source_project": "p", "priority": "normal",
         "choices": [], "checks": [], "version": 1, "status": status,
         "recommendation": "Ship", "recommended_choice": null,
         "response_choice": null, "response_text": null, "response_by": null,
@@ -53,6 +53,7 @@ async fn setup() -> (MockServer, tempfile::TempDir) {
 fn lam(dir: &tempfile::TempDir, args: &[&str]) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_lam"))
         .env("LAM_CONFIG", dir.path().join("config.toml"))
+        .env("LAM_MACHINE", "carraes")
         .arg("list")
         .args(args)
         .output()
@@ -138,4 +139,15 @@ async fn output_modes_are_mutually_exclusive() {
         let out = lam(&dir, &args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
+}
+
+#[tokio::test]
+async fn table_shows_the_friendly_machine_label() {
+    let (_server, dir) = setup().await;
+    let table = stdout(&lam(&dir, &[]));
+    assert!(
+        table.lines().all(|l| l.contains("mbp · mondrio")),
+        "{table}"
+    );
+    assert!(!table.contains("Carloss"), "{table}");
 }

@@ -29,5 +29,7 @@ data class Item(
     val canReply: Boolean get() = if (isFyi) responseText == null &&
         (status == StatusDto.OPEN || (status == StatusDto.DISMISSED && seenAt != null))
         else status == StatusDto.OPEN
-    val agentDisplay: String get() = name?.takeIf(String::isNotBlank) ?: "$sourceHost:$sourceProject"
+    val machine: String get() = machineLabel(sourceHost)
+    val origin: String get() = "$machine:$sourceProject"
+    val agentDisplay: String get() = name?.takeIf(String::isNotBlank) ?: origin
 }

@@ -2,6 +2,7 @@ mod client;
 mod commands;
 mod config;
 mod herdr;
+mod machine;
 mod name;
 mod notify;
 mod retry;
@@ -58,6 +59,10 @@ enum Cmd {
         /// Who is asking; inferred from tmux/zellij/screen as session:window, or $LAM_NAME
         #[arg(short = 'n', long)]
         name: Option<String>,
+        /// Where this lam comes from: mbp, mac, zapsign or carraes (aliases and hostnames
+        /// accepted). Defaults to $LAM_MACHINE, then this hostname; push fails if neither maps
+        #[arg(long)]
+        machine: Option<String>,
         #[arg(short, long, default_value = "")]
         body: String,
         #[arg(short, long, default_value = "normal", value_parser = ["low", "normal", "warning", "critical"])]
@@ -278,6 +283,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             title,
             kind,
             name,
+            machine,
             body,
             priority,
             choices,
@@ -293,6 +299,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             title,
             kind,
             name,
+            machine,
             body,
             priority,
             choices,
