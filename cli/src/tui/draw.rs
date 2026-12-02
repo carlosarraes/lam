@@ -784,6 +784,26 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_after_enter_on_an_fyi_already_shows_it_seen() {
+        let mut a = App::new("host".into());
+        let mut next = item("next1", "open", &[], "");
+        next.title = "Ship the build?".into();
+        a.set_items(vec![super::super::tests::fyi(), next]);
+        a.handle(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        let text = screen_text(&render(&a, 100, 12));
+        assert!(!text.contains("Release published"), "{text}");
+        assert!(text.contains("1 requests · 0 FYI"), "{text}");
+        assert!(!text.contains("working"), "{text}");
+        a.set_tab(Tab::History);
+        let text = screen_text(&render(&a, 100, 12));
+        let first_row = text.lines().nth(2).unwrap_or_default();
+        assert!(first_row.contains("Release published"), "{text}");
+        assert!(first_row.contains("Seen"), "{text}");
+    }
+
+    #[test]
     fn machine_shows_as_its_friendly_label_including_old_raw_hostnames() {
         let mut i = item("mac01", "open", &[], "");
         i.source_host = "Carloss-MacBook-Pro.local".into();

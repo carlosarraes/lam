@@ -5,10 +5,11 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::client::{Client, Item, Resolution};
+use crate::client::{Check, Client, Item, Resolution};
 use crate::config::Config;
 use crate::watch;
 
@@ -49,6 +50,57 @@ pub enum Action {
         index: usize,
         done: bool,
     },
+}
+
+impl Action {
+    fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Action::Resolve { .. }
+                | Action::Dismiss(_)
+                | Action::SetPending { .. }
+                | Action::Seen { .. }
+                | Action::SetCheck { .. }
+        )
+    }
+}
+
+/// A lane move or check toggle shown before the server acknowledged it. Holds both sides so a
+/// refresh can re-apply it and a rejection can undo it.
+#[derive(Debug, Clone)]
+enum Edit {
+    Pending {
+        id: String,
+        before: Option<String>,
+        after: Option<String>,
+    },
+    Check {
+        id: String,
+        index: usize,
+        before: Check,
+        after: Check,
+    },
+}
+
+impl Edit {
+    fn apply(&self, item: &mut Item, undo: bool) {
+        match self {
+            Edit::Pending { id, before, after } if *id == item.id => {
+                item.pending_at = if undo { before } else { after }.clone();
+            }
+            Edit::Check {
+                id,
+                index,
+                before,
+                after,
+            } if *id == item.id => {
+                if let Some(check) = item.checks.get_mut(*index) {
+                    *check = if undo { before } else { after }.clone();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Which pane the arrow/vim keys drive.
@@ -96,9 +148,12 @@ pub struct App {
     history_end: bool,
     /// A page is in flight. The network thread is serial, so there is at most one.
     history_loading: bool,
-    /// Items answered or dismissed here whose server reply has not landed, as they were on the
-    /// open lane, so a rejection can put them back.
+    /// Items answered, dismissed, marked seen or replied to here whose server reply has not
+    /// landed, as they were before, so a rejection can put them back.
     closing: Vec<Item>,
+    /// Lane moves and check toggles awaiting the server, oldest first. The network thread runs
+    /// jobs in order, so each result belongs to the front entry.
+    inflight: VecDeque<Edit>,
     /// The terminal granted the kitty flags, so Ctrl+number jumps actually arrive.
     kitty: bool,
     filter: String,
@@ -111,12 +166,15 @@ pub struct App {
     reader: bool,
     /// An explicitly opened FYI stays readable after it leaves the queue.
     reader_item: Option<Item>,
-    seen_error: Option<String>,
+    /// The last rejected action. It holds the status line until the next action, so a refresh
+    /// reporting "live" cannot hide it.
+    action_error: Option<String>,
     scroll: u16,
     /// Rendered length of the reader document, recorded while drawing so scrolling can clamp.
     doc_lines: Cell<u16>,
     mode: Mode,
     status: String,
+    connection: String,
     host: String,
 }
 
@@ -131,6 +189,7 @@ impl App {
             history_end: false,
             history_loading: false,
             closing: Vec::new(),
+            inflight: VecDeque::new(),
             kitty: false,
             filter: String::new(),
             check_sel: 0,
@@ -138,11 +197,12 @@ impl App {
             busy: false,
             reader: false,
             reader_item: None,
-            seen_error: None,
+            action_error: None,
             scroll: 0,
             doc_lines: Cell::new(0),
             mode: Mode::Normal,
             status: "connecting".into(),
+            connection: "connecting".into(),
             host,
         }
     }
@@ -170,7 +230,13 @@ impl App {
     /// Refreshes never move you: the same item stays selected, keeping its scroll position and
     /// check cursor. Only when it is gone (resolved, filtered away) does the cursor reset. This
     /// feeds the open lanes only — a refresh landing while you read history must not move it.
-    pub fn set_items(&mut self, items: Vec<Item>) {
+    /// Edits still in flight are laid over the server's rows, which may predate them.
+    pub fn set_items(&mut self, mut items: Vec<Item>) {
+        for item in &mut items {
+            for edit in &self.inflight {
+                edit.apply(item, false);
+            }
+        }
         if let Some(item) = self
             .reader_item
             .as_ref()
@@ -274,12 +340,14 @@ impl App {
         }
     }
 
-    /// Moves an answered or dismissed item from the open lane to the top of history before the
-    /// server confirms; `close_failed` undoes it.
+    /// Moves an answered, dismissed or seen item from the open lane to the top of history before
+    /// the server confirms, or shows a reply to an already closed FYI in place; `close_failed`
+    /// undoes it.
     fn begin_close(&mut self, action: &Action) {
         let (id, resolve, choice, text) = match action {
             Action::Resolve { id, choice, text } => (id, true, choice, text),
             Action::Dismiss(id) => (id, false, &None, &None),
+            Action::Seen { id, .. } => (id, true, &None, &None),
             _ => return,
         };
         let Some(original) = self
@@ -287,6 +355,8 @@ impl App {
             .items
             .iter()
             .chain(&self.pending.items)
+            .chain(&self.history.items)
+            .chain(&self.reader_item)
             .find(|i| &i.id == id)
             .cloned()
         else {
@@ -294,33 +364,57 @@ impl App {
         };
         let now = chrono::Utc::now().to_rfc3339();
         let mut closed = original.clone();
-        closed.status = if resolve && !original.is_fyi() {
-            "resolved"
-        } else {
-            "dismissed"
-        }
-        .into();
-        if resolve {
-            if original.is_fyi() {
-                closed.seen_at = Some(now.clone());
+        if original.status == "open" {
+            closed.status = if resolve && !original.is_fyi() {
+                "resolved"
+            } else {
+                "dismissed"
             }
+            .into();
+            closed.resolved_at = Some(now.clone());
+            if resolve && original.is_fyi() {
+                closed.seen_at = Some(now);
+            }
+        }
+        if resolve {
             closed.response_choice = choice.clone();
             closed.response_text = text.clone();
             closed.response_by = Some("cli".into());
         }
-        closed.resolved_at = Some(now);
-        self.requests.items.retain(|i| &i.id != id);
-        self.clamp_of(Tab::Requests);
-        self.pending.items.retain(|i| &i.id != id);
-        self.clamp_of(Tab::Pending);
-        self.prepend_history(vec![closed]);
+        if self.reader_item.as_ref().is_some_and(|r| &r.id == id) {
+            self.reader_item = Some(closed.clone());
+        }
+        if original.status == "open" {
+            self.requests.items.retain(|i| &i.id != id);
+            self.clamp_of(Tab::Requests);
+            self.pending.items.retain(|i| &i.id != id);
+            self.clamp_of(Tab::Pending);
+            self.prepend_history(vec![closed]);
+        } else if let Some(row) = self.history.items.iter_mut().find(|i| &i.id == id) {
+            *row = closed;
+        }
         self.closing.push(original);
     }
 
-    /// The server refused to close `id`: it goes back to the open lane and leaves history.
+    /// The server refused to close `id`: it goes back to where it was before the keypress.
     pub fn close_failed(&mut self, id: &str, error: String) {
         if let Some(pos) = self.closing.iter().position(|c| c.id == id) {
             let original = self.closing.remove(pos);
+            if self.reader_item.as_ref().is_some_and(|r| r.id == id) {
+                self.reader_item = Some(original.clone());
+            }
+            if original.status != "open" {
+                if let Some(row) = self
+                    .history
+                    .items
+                    .iter_mut()
+                    .find(|h| h.id == id && h.version <= original.version)
+                {
+                    *row = original;
+                }
+                self.fail(error);
+                return;
+            }
             self.history
                 .items
                 .retain(|h| h.id != id || h.version > original.version);
@@ -339,8 +433,90 @@ impl App {
                 self.clamp_of(tab);
             }
         }
-        self.set_busy(false);
-        self.set_status(error);
+        self.fail(error);
+    }
+
+    /// Shows a lane move or check toggle at once and remembers it until the server answers.
+    fn begin_edit(&mut self, action: &Action) {
+        let find = |id: &str| {
+            self.requests
+                .items
+                .iter()
+                .chain(&self.pending.items)
+                .chain(&self.reader_item)
+                .find(|i| i.id == id)
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        let edit = match action {
+            Action::SetPending { id, pending } => {
+                let Some(item) = find(id) else { return };
+                Edit::Pending {
+                    id: id.clone(),
+                    before: item.pending_at.clone(),
+                    after: pending.then_some(now),
+                }
+            }
+            Action::SetCheck { id, index, done } => {
+                let Some(check) = find(id).and_then(|i| i.checks.get(*index)) else {
+                    return;
+                };
+                Edit::Check {
+                    id: id.clone(),
+                    index: *index,
+                    before: check.clone(),
+                    after: Check {
+                        done: *done,
+                        at: done.then_some(now),
+                        ..check.clone()
+                    },
+                }
+            }
+            _ => return,
+        };
+        self.apply_edit(&edit, false);
+        self.inflight.push_back(edit);
+    }
+
+    fn apply_edit(&mut self, edit: &Edit, undo: bool) {
+        for item in self
+            .requests
+            .items
+            .iter_mut()
+            .chain(self.pending.items.iter_mut())
+            .chain(self.reader_item.as_mut())
+        {
+            edit.apply(item, undo);
+        }
+        if matches!(edit, Edit::Pending { .. }) {
+            let mut items: Vec<Item> = self
+                .requests
+                .items
+                .iter()
+                .chain(&self.pending.items)
+                .cloned()
+                .collect();
+            // The server's order, so the moved item lands where the next poll would put it.
+            items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            self.set_items(items);
+        }
+    }
+
+    /// The server accepted the oldest in-flight edit.
+    pub fn edit_done(&mut self) {
+        self.inflight.pop_front();
+    }
+
+    /// The server refused the oldest in-flight edit: put the item back as it was.
+    pub fn edit_failed(&mut self, error: String) {
+        if let Some(edit) = self.inflight.pop_front() {
+            self.apply_edit(&edit, true);
+        }
+        self.fail(error);
+    }
+
+    fn fail(&mut self, error: String) {
+        self.status = error.clone();
+        self.action_error = Some(error);
     }
 
     /// Throws away the history pane so the next load starts from the newest page again.
@@ -454,7 +630,11 @@ impl App {
     }
 
     fn set_connection_status(&mut self, status: String) {
-        self.set_status(self.seen_error.clone().unwrap_or(status));
+        self.connection = status;
+        self.status = self
+            .action_error
+            .clone()
+            .unwrap_or_else(|| self.connection.clone());
     }
 
     fn current(&self) -> Option<&Item> {
@@ -481,11 +661,19 @@ impl App {
             version: item.version,
         });
         self.reader_item = Some(item);
-        self.seen_error = None;
         action
     }
 
     fn reconcile_item(&mut self, item: Item) {
+        // Every mutation bumps the version, so a copy no newer than the one we are closing
+        // predates our request and would undo the optimistic close.
+        if self
+            .closing
+            .iter()
+            .any(|c| c.id == item.id && item.version <= c.version)
+        {
+            return;
+        }
         if item.status != "open" {
             self.closing.retain(|c| c.id != item.id);
             self.prepend_history(vec![item.clone()]);
@@ -503,9 +691,6 @@ impl App {
             .as_ref()
             .is_some_and(|reader| reader.id == item.id && reader.version <= item.version)
         {
-            if item.status != "open" {
-                self.seen_error = None;
-            }
             self.reader_item = Some(item.clone());
         }
         if let Some(row) = self
@@ -534,15 +719,6 @@ impl App {
                 .retain(|row| row.id != item.id || row.version > item.version);
             self.clamp_of(Tab::Pending);
         }
-    }
-
-    fn seen_result(&mut self, item: Option<Item>, error: Option<String>) {
-        if let Some(item) = item {
-            self.reconcile_item(item);
-        }
-        self.set_busy(false);
-        self.seen_error = error;
-        self.status = self.seen_error.clone().unwrap_or_else(|| "live".into());
     }
 
     /// Switching keeps each tab's cursor. The reader, check cursor and focus follow the newly
@@ -588,8 +764,12 @@ impl App {
     /// Translates a key press into an Action. Returns None when only internal state changed.
     pub fn handle(&mut self, key: KeyEvent) -> Option<Action> {
         let action = self.handle_key(key);
-        if let Some(action) = &action {
+        if let Some(action) = action.as_ref().filter(|a| a.mutates()) {
+            if self.action_error.take().is_some() {
+                self.status = self.connection.clone();
+            }
             self.begin_close(action);
+            self.begin_edit(action);
         }
         action
     }
@@ -852,10 +1032,6 @@ enum Job {
 enum Msg {
     Items(Vec<Item>),
     Item(Box<Item>),
-    Seen {
-        item: Option<Box<Item>>,
-        error: Option<String>,
-    },
     /// A page of items newest-first; `end` when the server returned fewer rows than we asked for.
     History {
         items: Vec<Item>,
@@ -863,11 +1039,15 @@ enum Msg {
         head: bool,
     },
     Failed(String),
-    /// Resolve or dismiss was refused; the optimistic close is rolled back.
+    /// Resolve, dismiss or seen was refused; the optimistic close is rolled back.
     CloseFailed {
         id: String,
         error: String,
     },
+    /// The oldest in-flight lane move or check toggle was accepted.
+    EditDone,
+    /// The oldest in-flight lane move or check toggle was refused and is rolled back.
+    EditFailed(String),
     /// A push arrived; `fresh` is true for new items (not closed/updated notices).
     Push {
         fresh: bool,
@@ -878,14 +1058,29 @@ enum Msg {
     Status(String),
 }
 
+/// A refusal rolls the optimistic close back, then the canonical item (fetched because a
+/// conflict usually means it changed elsewhere) reconciles over it.
 fn mark_seen(client: &Client, id: &str, version: u64, tx: &mpsc::Sender<Msg>) {
-    let (item, error) = match client.mark_seen(id, version) {
-        Ok(item) => (Some(item), None),
-        Err(error) => (client.show(id).ok(), Some(format!("seen failed: {error}"))),
-    };
-    let _ = tx.send(Msg::Seen {
-        item: item.map(Box::new),
-        error,
+    match client.mark_seen(id, version) {
+        Ok(item) => {
+            let _ = tx.send(Msg::Item(Box::new(item)));
+        }
+        Err(error) => {
+            let _ = tx.send(Msg::CloseFailed {
+                id: id.into(),
+                error: format!("seen failed: {error}"),
+            });
+            if let Ok(item) = client.show(id) {
+                let _ = tx.send(Msg::Item(Box::new(item)));
+            }
+        }
+    }
+}
+
+fn send_edit(result: Result<Item>, tx: &mpsc::Sender<Msg>) {
+    let _ = tx.send(match result {
+        Ok(_) => Msg::EditDone,
+        Err(error) => Msg::EditFailed(format!("{error}")),
     });
 }
 
@@ -950,28 +1145,24 @@ pub fn run(silent: bool) -> Result<i32> {
                 });
                 continue;
             }
-            let outcome = match job {
-                Job::Refresh => Ok(()),
-                Job::SetPending { id, pending } => client.set_pending(&id, pending).map(|_| ()),
+            match job {
+                Job::Refresh => {}
+                Job::SetPending { id, pending } => {
+                    send_edit(client.set_pending(&id, pending), &net_tx)
+                }
                 Job::Resolve { id, choice, text } => {
                     let result = client.resolve(&id, &Resolution { choice, text });
                     send_closed(id, result, &net_tx);
-                    Ok(())
                 }
                 Job::Dismiss(id) => {
                     let result = client.dismiss(&id);
                     send_closed(id, result, &net_tx);
-                    Ok(())
                 }
-                Job::Seen { id, version } => {
-                    mark_seen(&client, &id, version, &net_tx);
-                    Ok(())
+                Job::Seen { id, version } => mark_seen(&client, &id, version, &net_tx),
+                Job::SetCheck { id, index, done } => {
+                    send_edit(client.set_check(&id, index, done), &net_tx)
                 }
-                Job::SetCheck { id, index, done } => client.set_check(&id, index, done).map(|_| ()),
                 Job::History { .. } | Job::ReloadItem(_) => unreachable!("handled above"),
-            };
-            if let Err(e) = outcome {
-                let _ = net_tx.send(Msg::Failed(format!("{e}")));
             }
             // Every job ends by re-reading the queue, so the screen always catches up.
             let _ = net_tx.send(
@@ -1055,12 +1246,13 @@ fn event_loop(
                     app.reconcile_item(*item);
                     app.set_connection_status("live".into());
                 }
-                Msg::Seen { item, error } => app.seen_result(item.map(|item| *item), error),
                 Msg::History { items, end, head } => {
                     app.add_history(items, end, head);
                     app.set_busy(false);
                 }
                 Msg::CloseFailed { id, error } => app.close_failed(&id, error),
+                Msg::EditDone => app.edit_done(),
+                Msg::EditFailed(error) => app.edit_failed(error),
                 Msg::Failed(e) => {
                     app.set_busy(false);
                     app.history_failed();
@@ -1131,7 +1323,11 @@ fn event_loop(
                 continue;
             }
         };
-        app.set_busy(true);
+        // Everything else already shows its result; only loads have nothing to show until the
+        // server answers.
+        if matches!(job, Job::Refresh | Job::History { .. }) {
+            app.set_busy(true);
+        }
         if jobs.send(job).is_err() {
             app.set_status("network thread stopped");
         }
@@ -1395,7 +1591,7 @@ mod tests {
         let mut a = App::new("host".into());
         a.set_items(vec![fyi()]);
         a.handle(key('m'));
-        a.seen_result(None, Some("seen failed: conflict".into()));
+        a.close_failed("news1", "seen failed: conflict".into());
         a.set_items(vec![fyi()]);
         assert_eq!(a.requests.items[0].status, "open");
         assert!(a.requests.items[0].seen_at.is_none());
@@ -1416,7 +1612,7 @@ mod tests {
         let mut a = App::new("host".into());
         a.set_items(vec![fyi()]);
         a.handle(key('m'));
-        a.seen_result(None, Some("seen failed: offline".into()));
+        a.close_failed("news1", "seen failed: offline".into());
         a.set_connection_status("live".into());
         assert_eq!(a.status, "seen failed: offline");
     }
@@ -1451,7 +1647,8 @@ mod tests {
         let mut a = App::new("host".into());
         a.set_items(vec![fyi()]);
         a.handle(key('m'));
-        a.seen_result(Some(fyi()), Some("seen failed: offline".into()));
+        a.close_failed("news1", "seen failed: offline".into());
+        a.reconcile_item(fyi());
         let (tx, rx) = mpsc::channel();
         refresh_items(&mut a, vec![], &tx);
         let Job::ReloadItem(id) = rx.try_recv().expect("missing open reader must be reloaded")
@@ -1519,7 +1716,8 @@ mod tests {
         let mut a = App::new("host".into());
         a.set_items(vec![fyi()]);
         a.handle(key('m'));
-        a.seen_result(Some(fyi()), Some("seen failed: offline".into()));
+        a.close_failed("news1", "seen failed: offline".into());
+        a.reconcile_item(fyi());
         assert_eq!(a.handle(key('d')), Some(Action::Dismiss("news1".into())));
         let Msg::Item(item) = rx
             .try_recv()
@@ -1535,7 +1733,7 @@ mod tests {
         assert!(a.current().unwrap().seen_at.is_none());
         assert_eq!(a.handle(key('d')), None);
         assert!(a.reader);
-        assert!(a.seen_error.is_none());
+        assert!(a.action_error.is_none());
     }
 
     #[test]
@@ -1556,7 +1754,7 @@ mod tests {
         seen.status = "dismissed".into();
         seen.seen_at = Some("2026-09-08T12:00:00Z".into());
         seen.version = 8;
-        a.seen_result(Some(seen), None);
+        a.reconcile_item(seen);
         assert_eq!(a.current().unwrap().id, "req01");
     }
 
@@ -1571,7 +1769,7 @@ mod tests {
                 version: 7,
             })
         );
-        a.seen_result(None, Some("seen failed".into()));
+        a.close_failed("news1", "seen failed".into());
         assert!(!a.reader);
         assert_eq!(a.current().unwrap().status, "open");
         assert_eq!(a.status, "seen failed");
@@ -1638,10 +1836,13 @@ mod tests {
             let mut a = App::new("host".into());
             a.set_items(vec![fyi()]);
             a.handle(key('m'));
-            let Msg::Seen { item, error } = rx.recv().unwrap() else {
-                panic!("expected seen result")
-            };
-            a.seen_result(item.map(|item| *item), error);
+            for msg in rx.try_iter() {
+                match msg {
+                    Msg::Item(item) => a.reconcile_item(*item),
+                    Msg::CloseFailed { id, error } => a.close_failed(&id, error),
+                    _ => panic!("expected a seen result"),
+                }
+            }
             assert_eq!(a.current().unwrap().version, 8);
             if conflict {
                 assert_eq!(a.requests.items[0].status, "open");
@@ -2317,6 +2518,226 @@ mod tests {
             a.visible().len(),
             0,
             "the history row is titled r1, so it hides"
+        );
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::from(KeyCode::Enter)
+    }
+
+    fn json(i: &Item) -> serde_json::Value {
+        serde_json::to_value(i).unwrap()
+    }
+
+    fn lane_ids(a: &App, tab: Tab) -> Vec<&str> {
+        a.visible_of(tab).iter().map(|i| i.id.as_str()).collect()
+    }
+
+    /// A queue refresh, as the loop applies one, so the "live" status it reports is covered.
+    fn refreshed(a: &mut App, items: Vec<Item>) {
+        let (jobs, _work) = mpsc::channel();
+        refresh_items(a, items, &jobs);
+    }
+
+    #[test]
+    fn enter_on_an_fyi_closes_it_before_the_server_replies_and_a_refusal_restores_it() {
+        let mut a = App::new("host".into());
+        refreshed(&mut a, vec![fyi(), item("next1", "open", &[], "")]);
+        assert_eq!(
+            a.handle(enter()),
+            Some(Action::Seen {
+                id: "news1".into(),
+                version: 7
+            })
+        );
+        assert_eq!(lane_ids(&a, Tab::Requests), ["next1"]);
+        assert_eq!(history_ids(&a), ["news1"]);
+        assert_eq!(a.history.items[0].status, "dismissed");
+        assert!(a.history.items[0].seen_at.is_some());
+        assert_eq!(a.history.items[0].status_label(), "Seen");
+        assert!(!a.busy);
+        assert_eq!(a.status, "live");
+
+        refreshed(&mut a, vec![fyi(), item("next1", "open", &[], "")]);
+        assert_eq!(
+            lane_ids(&a, Tab::Requests),
+            ["next1"],
+            "a poll that raced the request must not bring it back"
+        );
+
+        a.close_failed("news1", "seen failed: offline".into());
+        assert_eq!(lane_ids(&a, Tab::Requests), ["news1", "next1"]);
+        assert_eq!(json(&a.requests.items[0]), json(&fyi()));
+        assert!(history_ids(&a).is_empty());
+        refreshed(&mut a, vec![fyi(), item("next1", "open", &[], "")]);
+        assert_eq!(a.status, "seen failed: offline");
+
+        a.handle(enter());
+        assert_eq!(a.status, "live", "the next action clears the error");
+        assert!(a.action_error.is_none());
+    }
+
+    #[test]
+    fn m_on_an_open_fyi_shows_it_seen_at_once_and_a_refusal_reopens_it() {
+        let mut a = App::new("host".into());
+        a.set_items(vec![fyi(), item("next1", "open", &[], "")]);
+        assert!(matches!(a.handle(key('m')), Some(Action::Seen { .. })));
+        assert!(a.reader);
+        assert_eq!(a.current().unwrap().id, "news1");
+        assert_eq!(a.current().unwrap().status_label(), "Seen");
+        assert_eq!(lane_ids(&a, Tab::Requests), ["next1"]);
+        assert_eq!(history_ids(&a), ["news1"]);
+        assert!(!a.busy);
+        assert_eq!(
+            a.handle(key('d')),
+            None,
+            "a seen FYI has nothing left to do"
+        );
+
+        a.close_failed("news1", "seen failed: 500".into());
+        assert!(a.reader);
+        assert_eq!(json(a.current().unwrap()), json(&fyi()));
+        assert_eq!(lane_ids(&a, Tab::Requests), ["news1", "next1"]);
+        assert!(history_ids(&a).is_empty());
+        refreshed(&mut a, vec![fyi(), item("next1", "open", &[], "")]);
+        assert_eq!(a.status, "seen failed: 500");
+    }
+
+    #[test]
+    fn replying_to_a_seen_fyi_shows_the_reply_in_history_at_once() {
+        let mut a = App::new("host".into());
+        let mut seen = fyi();
+        seen.status = "dismissed".into();
+        seen.seen_at = Some("2026-09-29T12:00:00Z".into());
+        a.handle(ctrl('3'));
+        a.add_history(vec![seen.clone()], true, false);
+        a.handle(key('m'));
+        a.handle(key('r'));
+        for c in "ok".chars() {
+            a.handle(key(c));
+        }
+        assert!(matches!(a.handle(enter()), Some(Action::Resolve { .. })));
+        assert_eq!(a.history.items[0].response_text.as_deref(), Some("ok"));
+        assert_eq!(a.history.items[0].status_label(), "Replied");
+        assert_eq!(a.current().unwrap().response_text.as_deref(), Some("ok"));
+        assert!(!a.busy);
+
+        a.close_failed("news1", "reply failed".into());
+        assert_eq!(history_ids(&a), ["news1"]);
+        assert_eq!(json(&a.history.items[0]), json(&seen));
+        assert_eq!(json(a.current().unwrap()), json(&seen));
+        refreshed(&mut a, vec![]);
+        assert_eq!(a.status, "reply failed");
+    }
+
+    #[test]
+    fn p_moves_lanes_at_once_survives_a_stale_poll_and_a_refusal_moves_it_back() {
+        let mut a = App::new("host".into());
+        let mut server = vec![item("aaa", "open", &[], ""), item("bbb", "open", &[], "")];
+        server[0].created_at = "2026-12-02T10:00:00Z".into();
+        server[1].created_at = "2026-12-02T09:00:00Z".into();
+        refreshed(&mut a, server.clone());
+        assert!(matches!(
+            a.handle(key('p')),
+            Some(Action::SetPending { pending: true, .. })
+        ));
+        assert_eq!(lane_ids(&a, Tab::Requests), ["bbb"]);
+        assert_eq!(lane_ids(&a, Tab::Pending), ["aaa"]);
+        assert!(a.pending.items[0].pending_at.is_some());
+        assert_eq!(a.current().unwrap().id, "bbb");
+        assert!(!a.busy);
+
+        refreshed(&mut a, server.clone());
+        assert_eq!(
+            lane_ids(&a, Tab::Pending),
+            ["aaa"],
+            "stale poll is overlaid"
+        );
+
+        a.edit_failed("409 conflict".into());
+        assert_eq!(lane_ids(&a, Tab::Requests), ["aaa", "bbb"]);
+        assert!(a.pending.items.is_empty());
+        assert!(a.requests.items[0].pending_at.is_none());
+        refreshed(&mut a, server);
+        assert_eq!(a.status, "409 conflict");
+        assert!(a.inflight.is_empty());
+    }
+
+    #[test]
+    fn p_on_a_pending_item_moves_it_back_and_an_ack_hands_over_to_the_server() {
+        let mut a = App::new("host".into());
+        let mut waiting = item("aaa", "open", &[], "");
+        waiting.pending_at = Some("2026-10-29T12:00:00Z".into());
+        let server = vec![waiting.clone(), item("bbb", "open", &[], "")];
+        a.set_items(server.clone());
+        a.handle(key('l'));
+        assert!(matches!(
+            a.handle(key('p')),
+            Some(Action::SetPending { pending: false, .. })
+        ));
+        assert!(a.pending.items.is_empty());
+        assert_eq!(a.pending.selected, 0);
+        assert_eq!(lane_ids(&a, Tab::Requests), ["bbb", "aaa"]);
+        assert!(!a.busy);
+        a.set_items(server.clone());
+        assert!(a.pending.items.is_empty(), "stale poll is overlaid");
+
+        a.edit_done();
+        assert!(a.inflight.is_empty());
+        a.set_items(server);
+        assert_eq!(
+            lane_ids(&a, Tab::Pending),
+            ["aaa"],
+            "once acknowledged the server is the source of truth again"
+        );
+
+        a.edit_failed("late".into());
+        assert_eq!(lane_ids(&a, Tab::Pending), ["aaa"], "nothing left to undo");
+    }
+
+    #[test]
+    fn space_ticks_and_unticks_at_once_and_a_refusal_restores_the_check() {
+        for done in [false, true] {
+            let mut a = checklist([done, false, false]);
+            let server = a.requests.items.clone();
+            let before = server[0].checks[0].clone();
+            a.handle(KeyEvent::from(KeyCode::Tab));
+            assert!(matches!(
+                a.handle(key(' ')),
+                Some(Action::SetCheck { index: 0, .. })
+            ));
+            let check = &a.requests.items[0].checks[0];
+            assert_eq!(check.done, !done);
+            assert_eq!(check.at.is_some(), !done);
+            assert_eq!(a.check_sel, if done { 0 } else { 1 });
+            assert!(!a.busy);
+
+            refreshed(&mut a, server.clone());
+            assert_eq!(a.requests.items[0].checks[0].done, !done, "stale poll");
+
+            a.edit_failed("check failed".into());
+            assert_eq!(a.requests.items[0].checks[0], before);
+            refreshed(&mut a, server);
+            assert_eq!(a.status, "check failed");
+            assert_eq!(a.requests.items[0].checks[0], before);
+        }
+    }
+
+    #[test]
+    fn a_check_ack_drops_its_overlay_but_keeps_later_ones() {
+        let mut a = checklist([false, false, false]);
+        let server = a.requests.items.clone();
+        a.handle(KeyEvent::from(KeyCode::Tab));
+        a.handle(key(' '));
+        a.handle(key(' '));
+        assert_eq!(a.inflight.len(), 2);
+        a.edit_done();
+        a.set_items(server);
+        let done: Vec<bool> = a.requests.items[0].checks.iter().map(|c| c.done).collect();
+        assert_eq!(
+            done,
+            [false, true, false],
+            "only the unacknowledged tick stays"
         );
     }
 }
