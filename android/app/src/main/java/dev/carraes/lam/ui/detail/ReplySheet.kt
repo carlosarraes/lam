@@ -27,7 +27,7 @@ fun ReplySheet(state: DecisionState, onEdit: (String) -> Unit, onReview: () -> U
             Text(stringResource(if (state.item?.isFyi == true) R.string.fyi_reply_optional else R.string.detail_reply_resolves), style = MaterialTheme.typography.bodyMedium)
             OutlinedTextField(state.reply, onEdit, modifier = Modifier.fillMaxWidth().testTag("reply-input").focusRequester(focus),
                 label = { Text(stringResource(R.string.detail_reply_label)) }, minLines = 4, maxLines = 10,
-                enabled = !state.submitting, isError = state.replyBytes > 8192, shape = RoundedCornerShape(8.dp),
+                isError = state.replyBytes > 8192, shape = RoundedCornerShape(8.dp),
                 supportingText = { Text(stringResource(R.string.detail_reply_bytes, state.replyBytes)) })
             Button(onReview, enabled = state.replyEnabled && state.replyValid, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.detail_review_reply))

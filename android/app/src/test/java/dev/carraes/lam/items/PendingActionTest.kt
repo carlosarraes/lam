@@ -50,7 +50,7 @@ class PendingActionTest {
         assertEquals(listOf("pending:a:true", "pending:a:false"), f.api.calls)
     }
 
-    @Test fun duplicateTapsAreBlockedWhileMoveIsInFlight() = runTest {
+    @Test fun moveIsOptimisticAndDuplicateTapsAreIdempotentWhileInFlight() = runTest {
         val f = fixture()
         val gate = CompletableDeferred<Unit>()
         f.api.beforeWrite = { gate.await() }
@@ -60,15 +60,14 @@ class PendingActionTest {
         f.vm.togglePending()
         runCurrent()
 
-        assertTrue(f.vm.state.value.movingPending)
-        assertFalse(f.vm.state.value.actionsEnabled)
-        assertFalse(f.vm.state.value.replyEnabled)
-        assertNull(f.store.get("a")?.canonical?.pendingAt)
+        assertEquals(ItemRepositoryTest.NOW.toString(), f.vm.state.value.item?.pendingAt)
+        assertTrue(f.vm.state.value.actionsEnabled)
         assertEquals(1, f.api.submissions)
         gate.complete(Unit)
         runCurrent()
         assertFalse(f.vm.state.value.movingPending)
-        assertTrue(f.vm.state.value.actionsEnabled)
+        assertEquals(2L, f.vm.state.value.item?.version)
+        assertNull(f.store.get("a")?.optimisticTag)
     }
 
     @Test fun rejectedMoveKeepsCacheAndReportsFailure() = runTest {

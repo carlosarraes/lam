@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,7 +36,7 @@ internal class DefaultItemRepository(
     private val storage: ItemStorage,
     private val apiProvider: () -> LamApi?,
     private val credentials: CredentialStore,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val clock: Clock = Clock.systemUTC(),
     private val connectivity: StateFlow<ConnectivityStatus> = MutableStateFlow(ConnectivityStatus(true, 0)),
 ) : ItemRepository, DeviceSettings {
@@ -204,48 +205,28 @@ internal class DefaultItemRepository(
         return HistoryResult(succeeded, nextCursor)
     }
 
-    override suspend fun answer(id: String, answer: FinalAnswer): Boolean = operation(mutation = true) { session ->
-        val canonical = session.api.getItem(id)
-        if (canonical.kind == ItemKindDto.FYI && answer != FinalAnswer.Dismiss && answer !is FinalAnswer.Text) return@operation false
-        if (answer is FinalAnswer.Text && (answer.value.isBlank() || answer.value.toByteArray(Charsets.UTF_8).size > 8192)) return@operation false
-        var allowed = false
-        if (!commit(session) {
-            storage.upsert(listOf(ItemMapper.toEntity(canonical)))
-            val stored = storage.get(id)?.let(ItemMapper::toItem)
-            allowed = if (answer is FinalAnswer.Text) stored?.canReply == true else stored?.status == StatusDto.OPEN
-        }) return@operation false
-        if (!allowed) {
-            errorEvents.trySend(ApiError.AlreadyClosed(null))
-            return@operation false
-        }
-        // The generation guard prevents submission after unpair while the preflight read was pending.
-        if (!prepareSubmission(session, id)) return@operation false
-        val tag = UUID.randomUUID().toString()
-        var snapshot: ItemEntity? = null
-        // Leave the queue and top history now; the canonical result or a rollback settles it.
-        if (!commit(session) {
-            snapshot = storage.get(id)?.also { current ->
-                val closed = ItemMapper.toEntity(current.canonical.closedBy(answer, clock.instant().toString())).copy(optimisticTag = tag)
-                storage.optimistic(current, closed)
-                storage.cacheHistory(HistoryQuery().key, listOf(closed), replace = false)
+    override suspend fun answer(id: String, answer: FinalAnswer): Boolean {
+        if (answer is FinalAnswer.Text && (answer.value.isBlank() || answer.value.toByteArray(Charsets.UTF_8).size > 8192)) return false
+        return optimisticMutation(id, history = true, change = { row ->
+            val current = ItemMapper.toItem(row)
+            val allowed = if (answer is FinalAnswer.Text) current.canReply else current.status == StatusDto.OPEN
+            when {
+                current.isFyi && answer != FinalAnswer.Dismiss && answer !is FinalAnswer.Text -> null
+                allowed -> ItemMapper.toEntity(row.canonical.closedBy(answer, clock.instant().toString()))
+                // An identical answer already in flight owns the outcome.
+                row.optimisticTag != null -> null
+                else -> {
+                    errorEvents.trySend(ApiError.AlreadyClosed(null))
+                    null
+                }
             }
-        }) return@operation false
-        try {
-            val result = when (answer) {
-                FinalAnswer.Complete -> session.api.complete(id)
-                is FinalAnswer.Choice -> session.api.replyChoice(id, answer.value)
-                is FinalAnswer.Text -> session.api.replyText(id, answer.value)
-                FinalAnswer.Dismiss -> session.api.dismiss(id)
+        }) { api ->
+            when (answer) {
+                FinalAnswer.Complete -> api.complete(id)
+                is FinalAnswer.Choice -> api.replyChoice(id, answer.value)
+                is FinalAnswer.Text -> api.replyText(id, answer.value)
+                FinalAnswer.Dismiss -> api.dismiss(id)
             }
-            commit(session) {
-                storage.upsert(listOf(ItemMapper.toEntity(result)))
-                unresolvedFinalAnswer = null
-            }
-        } catch (error: Exception) {
-            snapshot?.let { previous -> withContext(NonCancellable) { commit(session) { storage.rollback(previous, tag) } } }
-            if (error !is ApiError) throw error
-            mutationFailed(session, id, error, finalAnswer = true)
-            false
         }
     }
 
@@ -258,36 +239,13 @@ internal class DefaultItemRepository(
         } else copy(status = StatusDto.RESOLVED, resolvedAt = at, responseText = answer.value, responseBy = ResponseByDto.PHONE)
     }
 
-    override suspend fun setCheck(id: String, index: Int, done: Boolean): Boolean = operation(mutation = true) { session ->
-        val snapshot = stateLock.withLock {
-            if (session.generation != generation) null else storage.get(id)
-        } ?: return@operation false
-        if (snapshot.canonical.kind == ItemKindDto.FYI || snapshot.canonical.status != StatusDto.OPEN || index !in snapshot.canonical.checks.indices) return@operation false
-        val tag = UUID.randomUUID().toString()
-        val checks = snapshot.canonical.checks.mapIndexed { i, check ->
+    override suspend fun setCheck(id: String, index: Int, done: Boolean): Boolean = optimisticMutation(id, change = { row ->
+        val canonical = row.canonical
+        if (canonical.kind == ItemKindDto.FYI || canonical.status != StatusDto.OPEN || index !in canonical.checks.indices) null
+        else row.copy(canonical = canonical.copy(checks = canonical.checks.mapIndexed { i, check ->
             if (i == index) check.copy(done = done, at = if (done) clock.instant().toString() else null) else check
-        }
-        if (!commit(session) { storage.optimistic(snapshot, snapshot.copy(canonical = snapshot.canonical.copy(checks = checks), optimisticTag = tag)) }) return@operation false
-        if (!prepareSubmission(session, id)) {
-            withContext(NonCancellable) { commit(session) { storage.rollback(snapshot, tag) } }
-            return@operation false
-        }
-        try {
-            val canonical = session.api.setCheck(id, index, done)
-            commit(session) {
-                storage.upsert(listOf(ItemMapper.toEntity(canonical)))
-                unresolvedFinalAnswer = null
-            }
-        } catch (error: Exception) {
-            withContext(NonCancellable) {
-                commit(session) { storage.rollback(snapshot, tag) }
-            }
-            if (error is CancellationException) throw error
-            // A final check can close the request; recover its outcome before the open queue prunes it.
-            mutationFailed(session, id, error, finalAnswer = true)
-            false
-        }
-    }
+        }))
+    }) { api -> api.setCheck(id, index, done) }
 
     override suspend fun unpair() = withContext(NonCancellable) {
         credentialChanges.withLock {
@@ -300,46 +258,82 @@ internal class DefaultItemRepository(
         }
     }
 
-    override suspend fun setPending(id: String, pending: Boolean): Boolean = operation(mutation = true) { session ->
-        val snapshot = stateLock.withLock {
-            if (session.generation != generation) null else storage.get(id)?.canonical
-        } ?: return@operation false
-        if (snapshot.status != StatusDto.OPEN || !prepareSubmission(session, id)) return@operation false
-        try {
-            val canonical = session.api.setPending(id, pending)
-            commit(session) {
-                storage.upsert(listOf(ItemMapper.toEntity(canonical)))
-                unresolvedFinalAnswer = null
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            mutationFailed(session, id, error, finalAnswer = true)
-            false
+    override suspend fun setPending(id: String, pending: Boolean): Boolean = optimisticMutation(id, change = { row ->
+        val canonical = row.canonical
+        when {
+            canonical.status != StatusDto.OPEN -> null
+            (canonical.pendingAt != null) == pending -> row
+            else -> row.copy(canonical = canonical.copy(pendingAt = if (pending) clock.instant().toString() else null))
         }
-    }
+    }) { api -> api.setPending(id, pending) }
 
-    override suspend fun markSeen(id: String, version: Long): Boolean = operation(mutation = true) { session ->
-        val snapshot = stateLock.withLock {
-            if (session.generation != generation) null else storage.get(id)?.canonical
-        } ?: return@operation false
-        if (snapshot.kind != ItemKindDto.FYI) return@operation false
-        if (snapshot.seenAt != null) return@operation true
-        if (snapshot.status != StatusDto.OPEN || !prepareSubmission(session, id)) return@operation false
-        try {
-            val canonical = session.api.markSeen(id, version)
-            val committed = commit(session) {
-                storage.upsert(listOf(ItemMapper.toEntity(canonical)))
-                unresolvedFinalAnswer = null
+    override suspend fun markSeen(id: String, version: Long): Boolean = optimisticMutation(id,
+        accept = { it.kind == ItemKindDto.FYI && it.seenAt != null },
+        change = { row ->
+            val canonical = row.canonical
+            when {
+                canonical.kind != ItemKindDto.FYI -> null
+                canonical.seenAt != null -> row
+                canonical.status != StatusDto.OPEN -> null
+                else -> clock.instant().toString().let { at ->
+                    ItemMapper.toEntity(canonical.copy(status = StatusDto.DISMISSED, resolvedAt = canonical.resolvedAt ?: at, seenAt = at))
+                }
             }
-            committed && canonical.kind == ItemKindDto.FYI && canonical.seenAt != null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            mutationFailed(session, id, error, finalAnswer = true)
-            false
+        }) { api -> api.markSeen(id, version) }
+
+    /**
+     * Applies [change] to the stored row before queueing behind other network operations, then sends the write.
+     * [change] returns null to reject locally, or the unchanged row when the outcome is already stored.
+     * The write runs in the repository scope so leaving the screen cannot cancel a change the UI already shows.
+     */
+    private suspend fun optimisticMutation(
+        id: String,
+        history: Boolean = false,
+        accept: (ItemDto) -> Boolean = { true },
+        change: (ItemEntity) -> ItemEntity?,
+        send: suspend (LamApi) -> ItemDto,
+    ): Boolean = scope.async {
+        initialized.await()
+        val tag = UUID.randomUUID().toString()
+        val (startGeneration, snapshot) = stateLock.withLock {
+            val network = connectivity.value
+            if (paired == null || !network.available || reconciledConnectionEpoch != network.epoch || !state.value.mutationsEnabled) return@async false
+            val snapshot = storage.get(id) ?: return@async false
+            val changed = change(snapshot) ?: return@async false
+            if (changed == snapshot) return@async true
+            val optimistic = changed.copy(optimisticTag = tag)
+            storage.optimistic(snapshot, optimistic)
+            if (history) storage.cacheHistory(HistoryQuery().key, listOf(optimistic), replace = false)
+            generation to snapshot
         }
-    }
+        val rollback: suspend () -> Unit = {
+            withContext(NonCancellable) { stateLock.withLock { if (generation == startGeneration) storage.rollback(snapshot, tag) } }
+        }
+        var settled = false
+        try {
+            operation(mutation = true) { session ->
+                if (session.generation != startGeneration || !prepareSubmission(session, id)) return@operation false
+                try {
+                    val canonical = send(session.api)
+                    settled = commit(session) {
+                        // A later optimistic change on this row is still in flight; its own result supersedes this one.
+                        val current = storage.get(id)?.optimisticTag
+                        if (current == null || current == tag) storage.upsert(listOf(ItemMapper.toEntity(canonical)))
+                        unresolvedFinalAnswer = null
+                    }
+                    settled && accept(canonical)
+                } catch (error: Exception) {
+                    rollback()
+                    if (error is CancellationException) throw error
+                    // The write may have committed remotely; recover its outcome before the open queue prunes it.
+                    mutationFailed(session, id, error, finalAnswer = true)
+                    false
+                }
+            }
+        } finally {
+            if (!settled) rollback()
+        }
+    }.await()
 
     private suspend fun replaceCredential(server: PairedServer, credential: String) {
         require(credential.isNotBlank()) { "credential must not be blank" }

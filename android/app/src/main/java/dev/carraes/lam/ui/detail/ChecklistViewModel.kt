@@ -13,7 +13,7 @@ data class ChecklistState(
     val saving: Boolean = false,
     val failure: Long? = null,
 ) {
-    val actionsEnabled: Boolean get() = item?.status == StatusDto.OPEN && sync.mutationsEnabled && !saving
+    val actionsEnabled: Boolean get() = item?.status == StatusDto.OPEN && sync.mutationsEnabled
 }
 
 class ChecklistViewModel(private val id: String, private val repository: ItemRepository) : ViewModel() {

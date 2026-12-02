@@ -46,7 +46,7 @@ class RequestsViewModelTest {
         assertNull(requests.state.value.items.single().pendingAt)
     }
 
-    @Test fun rowMoveBlocksDuplicateTapsAndStaleOrMissingItems() = runTest {
+    @Test fun rowMoveKeepsActionsEnabledAndBlocksStaleOrMissingItems() = runTest {
         val repo = RequestsFakeRepository().apply {
             openItems.value = listOf(request("request"))
             syncState.value = SyncState.Current(now)
@@ -58,11 +58,10 @@ class RequestsViewModelTest {
 
         vm.togglePending("missing")
         vm.togglePending("request")
-        vm.togglePending("request")
         runCurrent()
 
         assertEquals(listOf("request" to true), repo.pendingCalls)
-        assertFalse(vm.state.value.actionsEnabled)
+        assertTrue(vm.state.value.actionsEnabled)
         repo.pendingGate!!.complete(Unit)
         runCurrent()
         assertTrue(vm.state.value.actionsEnabled)
