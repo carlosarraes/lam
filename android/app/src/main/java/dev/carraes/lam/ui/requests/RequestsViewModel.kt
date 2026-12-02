@@ -32,7 +32,6 @@ data class RequestsState(
 class RequestsViewModel(private val repository: ItemRepository, private val reconcile: suspend () -> Boolean, clock: Clock = Clock.systemUTC(), private val pending: Boolean = false) : ViewModel() {
     private data class Filters(val query: String = "", val type: ItemTypeDto? = null, val priority: PriorityDto? = null)
     private val filters = MutableStateFlow(Filters())
-    private val movingPending = MutableStateFlow(false)
     private val pendingFailureEvents = Channel<Unit>(Channel.BUFFERED)
     val pendingFailures = pendingFailureEvents.receiveAsFlow()
     // This updates labels only while a screen collects state. It never performs network work.
@@ -42,7 +41,7 @@ class RequestsViewModel(private val repository: ItemRepository, private val reco
             delay(60_000)
         }
     }
-    val state: StateFlow<RequestsState> = combine(repository.openItems, repository.syncState, filters, time, movingPending) { items, sync, filter, now, moving ->
+    val state: StateFlow<RequestsState> = combine(repository.openItems, repository.syncState, filters, time) { items, sync, filter, now ->
         val query = filter.query.trim()
         val visible = items.filter { item ->
             item.status == StatusDto.OPEN &&
@@ -56,7 +55,7 @@ class RequestsViewModel(private val repository: ItemRepository, private val reco
             refreshing = sync == SyncState.Refreshing,
             stale = sync is SyncState.Stale,
             lastSuccess = when (sync) { is SyncState.Current -> sync.lastSuccess; is SyncState.Stale -> sync.lastSuccess; else -> null },
-            actionsEnabled = sync.mutationsEnabled && !moving,
+            actionsEnabled = sync.mutationsEnabled,
             now = now, pending = pending)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), RequestsState(now = clock.instant(), pending = pending))
 
@@ -68,8 +67,7 @@ class RequestsViewModel(private val repository: ItemRepository, private val reco
 
     fun togglePending(id: String) {
         val item = state.value.items.find { it.id == id } ?: return
-        if (movingPending.value || !repository.syncState.value.mutationsEnabled) return
-        movingPending.value = true
+        if (!repository.syncState.value.mutationsEnabled) return
         viewModelScope.launch {
             val succeeded = try {
                 repository.setPending(id, item.pendingAt == null)
@@ -77,8 +75,6 @@ class RequestsViewModel(private val repository: ItemRepository, private val reco
                 throw cancelled
             } catch (_: Exception) {
                 false
-            } finally {
-                movingPending.value = false
             }
             if (!succeeded) pendingFailureEvents.trySend(Unit)
         }

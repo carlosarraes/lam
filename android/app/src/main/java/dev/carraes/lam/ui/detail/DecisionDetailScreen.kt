@@ -86,15 +86,15 @@ fun DecisionDetailScreen(
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) }
                 Text(stringResource(if (state.item?.isFyi == true) R.string.fyi_detail else R.string.request_detail), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                TextButton(onRefresh, enabled = !state.refreshing && !state.submitting && !state.movingPending) { Text(stringResource(R.string.detail_refresh)) }
+                TextButton(onRefresh, enabled = !state.refreshing) { Text(stringResource(R.string.detail_refresh)) }
                 Box {
-                    IconButton({ menu = true }, enabled = state.actionsEnabled && checklist?.saving != true) {
+                    IconButton({ menu = true }, enabled = state.actionsEnabled) {
                         Icon(Icons.Default.MoreVert, stringResource(R.string.more_actions))
                     }
                     DropdownMenu(menu, { menu = false }) {
                         if (state.item?.status == StatusDto.OPEN) DropdownMenuItem(
                             text = { Text(stringResource(if (state.item.pendingAt == null) R.string.move_to_pending else R.string.back_to_requests)) },
-                            enabled = state.actionsEnabled && !state.refreshing && checklist?.saving != true,
+                            enabled = state.actionsEnabled && !state.refreshing,
                             onClick = { menu = false; onTogglePending() },
                         )
                         if (state.item?.isFyi == false) DropdownMenuItem(text = { Text(stringResource(R.string.quick_response)) }, onClick = { menu = false; onQuickResponse() })
@@ -125,7 +125,7 @@ fun DecisionDetailScreen(
                     if (item.link.isNotBlank()) TextButton(onClick = { destination = item.link }) { Text(stringResource(R.string.detail_related_link)) }
                     if (item.isFyi && state.seenFailed && item.seenAt == null) {
                         Text(stringResource(R.string.fyi_seen_failed), color = Amber)
-                        TextButton(onRefresh, enabled = !state.refreshing && !state.markingSeen) { Text(stringResource(R.string.pairing_retry_sync)) }
+                        TextButton(onRefresh, enabled = !state.refreshing) { Text(stringResource(R.string.pairing_retry_sync)) }
                     }
                     if (item.status == StatusDto.OPEN || item.canReply) {
                         if (!state.sync.mutationsEnabled || state.loadFailed) {
@@ -144,8 +144,6 @@ fun DecisionDetailScreen(
                         }
                         if (state.answerFailed) Text(stringResource(if (item.isFyi) R.string.fyi_action_failed else R.string.detail_answer_failed), color = Amber)
                         if (state.pendingFailed) Text(stringResource(R.string.pending_action_failed), color = Amber)
-                        if (state.movingPending) Text(stringResource(R.string.pending_moving), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        if (state.submitting) Text(stringResource(R.string.detail_sending), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                     }
                     if (item.isFyi && item.canReply) {
                         TextButton(onWriteReply, enabled = state.replyEnabled, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.fyi_write_reply)) }

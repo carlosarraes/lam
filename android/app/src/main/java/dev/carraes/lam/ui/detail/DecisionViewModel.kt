@@ -27,8 +27,8 @@ data class DecisionState(
     val pendingFailed: Boolean = false,
 ) {
     val missing: Boolean get() = item == null && !loading && !loadFailed
-    val actionsEnabled: Boolean get() = item?.status == StatusDto.OPEN && sync.mutationsEnabled && !submitting && !markingSeen && !movingPending && !loadFailed
-    val replyEnabled: Boolean get() = item?.canReply == true && sync.mutationsEnabled && !submitting && !markingSeen && !movingPending && !loadFailed
+    val actionsEnabled: Boolean get() = item?.status == StatusDto.OPEN && sync.mutationsEnabled && !loadFailed
+    val replyEnabled: Boolean get() = item?.canReply == true && sync.mutationsEnabled && !loadFailed
     val replyBytes: Int get() = reply.toByteArray(Charsets.UTF_8).size
     val replyValid: Boolean get() = reply.isNotBlank() && replyBytes <= 8 * 1024
 }
@@ -64,7 +64,7 @@ class DecisionViewModel(
     }
 
     fun refresh() {
-        if (state.value.refreshing || state.value.submitting || state.value.markingSeen || state.value.movingPending) return
+        if (state.value.refreshing) return
         mutableState.update { it.copy(refreshing = true, loading = it.item == null, confirmation = null) }
         viewModelScope.launch {
             var succeeded = false
@@ -161,7 +161,7 @@ class DecisionViewModel(
     }
 
     fun editReply(text: String) {
-        if (state.value.replyOpen && !state.value.submitting) mutableState.update { it.copy(reply = text, confirmation = null) }
+        if (state.value.replyOpen) mutableState.update { it.copy(reply = text, confirmation = null) }
     }
 
     fun reviewReply() {

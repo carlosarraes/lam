@@ -16,13 +16,13 @@ class DecisionRepositoryIntegrationTest {
     @Before fun setup() { Dispatchers.setMain(StandardTestDispatcher()) }
     @After fun teardown() { Dispatchers.resetMain() }
 
-    @Test fun plainCompletionPreflightsAndRecoversLostResponseWithoutReplay() = runTest {
+    @Test fun plainCompletionRecoversLostResponseWithoutReplay() = runTest {
         val f = fixture()
         f.api.fetched = f.api.fetched.copy(choices = emptyList())
         assertFalse(f.repo.answer("a", FinalAnswer.Complete))
         runCurrent()
         assertEquals(StatusDto.RESOLVED, f.vm.state.value.item?.status)
-        assertEquals(listOf("get:a", "complete:a", "get:a", "open"), f.api.calls)
+        assertEquals(listOf("complete:a", "get:a", "open"), f.api.calls)
         assertEquals(1, f.api.submissions)
     }
 
@@ -97,7 +97,7 @@ class DecisionRepositoryIntegrationTest {
         assertFalse(f.vm.state.value.missing)
         assertFalse(f.vm.state.value.actionsEnabled)
         assertTrue(f.repo.openItems.first().isEmpty())
-        assertEquals(listOf("get:a", "choice:a:done", "get:a", "open"), f.api.calls)
+        assertEquals(listOf("choice:a:done", "get:a", "open"), f.api.calls)
         assertEquals(1, f.api.submissions)
         assertEquals(SyncState.Current(ItemRepositoryTest.NOW), f.repo.syncState.value)
     }
@@ -134,12 +134,12 @@ class DecisionRepositoryIntegrationTest {
         assertTrue(f.vm.state.value.answerFailed)
         assertTrue(f.repo.syncState.value is SyncState.Stale)
         assertFalse(f.vm.state.value.actionsEnabled)
-        assertEquals(listOf("get:a", "choice:a:done", "get:a"), f.api.calls)
+        assertEquals(listOf("choice:a:done", "get:a"), f.api.calls)
         f.api.beforeGet = {}
         assertTrue(f.repo.refresh()); runCurrent()
         assertEquals(StatusDto.RESOLVED, f.vm.state.value.item?.status)
         assertEquals(ResponseByDto.PHONE, f.vm.state.value.item?.responseBy)
-        assertEquals(listOf("get:a", "choice:a:done", "get:a", "get:a", "open"), f.api.calls)
+        assertEquals(listOf("choice:a:done", "get:a", "get:a", "open"), f.api.calls)
         assertEquals(1, f.api.submissions)
     }
 
@@ -167,7 +167,7 @@ class DecisionRepositoryIntegrationTest {
         assertNull(f.credentials.state.value)
         assertNull(f.repo.item("a").first())
         assertFalse(f.vm.state.value.actionsEnabled)
-        assertEquals(listOf("get:a", "choice:a:done", "get:a"), f.api.calls)
+        assertEquals(listOf("choice:a:done", "get:a"), f.api.calls)
         assertEquals(1, f.api.submissions)
     }
 
@@ -190,19 +190,19 @@ class DecisionRepositoryIntegrationTest {
         assertNull(f.repo.item("a").first())
     }
 
-    @Test fun cancellationDuringRecoveryPropagatesAndKeepsReadPendingForNextRefresh() = runTest {
+    @Test fun cancelledCallerLeavesRecoveryRunningUntilCanonicalOutcomeLands() = runTest {
         val f = fixture()
-        f.api.beforeGet = { if (f.api.submissions > 0) CompletableDeferred<Unit>().await() }
+        val recovery = CompletableDeferred<Unit>()
+        f.api.beforeGet = { if (f.api.submissions > 0) recovery.await() }
         val answer = launch { f.repo.answer("a", FinalAnswer.Choice("done")) }
         runCurrent()
         answer.cancelAndJoin(); runCurrent()
         assertTrue(answer.isCancelled)
-        assertTrue(f.repo.syncState.value is SyncState.Stale)
         assertEquals(StatusDto.OPEN, f.vm.state.value.item?.status)
         assertFalse(f.vm.state.value.actionsEnabled)
-        f.api.beforeGet = {}
-        assertTrue(f.repo.refresh()); runCurrent()
+        recovery.complete(Unit); runCurrent()
         assertEquals(StatusDto.RESOLVED, f.vm.state.value.item?.status)
+        assertEquals(SyncState.Current(ItemRepositoryTest.NOW), f.repo.syncState.value)
         assertEquals(1, f.api.submissions)
     }
 

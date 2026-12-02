@@ -291,21 +291,27 @@ class ItemRepositoryTest {
         assertTrue(repo.syncState.value.mutationsEnabled)
     }
 
-    @Test fun `loss during answer preflight prevents submission even when network returns before preflight completes`() = runTest {
+    @Test fun `answer queued behind another request is visible at once and a network change before sending rolls it back`() = runTest {
         val network = MutableStateFlow(ConnectivityStatus(true, 0))
         val api = FakeApi()
         val repo = DefaultItemRepository(MemoryStorage(), { api }, FakeCredentials(), backgroundScope, Clock.fixed(NOW, ZoneOffset.UTC), network)
         repo.refresh()
         val held = CompletableDeferred<Unit>()
         api.beforeGet = { held.await() }
+        val busy = async { repo.refreshItem("a") }
+        runCurrent()
         val answer = async { repo.answer("a", FinalAnswer.Dismiss) }
         runCurrent()
+        assertEquals(StatusDto.DISMISSED, repo.item("a").first()!!.status)
+        assertTrue(repo.openItems.first().isEmpty())
         network.value = ConnectivityStatus(false, 1)
         runCurrent()
         network.value = ConnectivityStatus(true, 2)
         held.complete(Unit)
+        busy.await()
         assertFalse(answer.await())
         assertEquals(0, api.submissions)
+        assertEquals(StatusDto.OPEN, repo.item("a").first()!!.status)
         assertFalse(repo.syncState.value.mutationsEnabled)
     }
 
@@ -443,13 +449,19 @@ class ItemRepositoryTest {
         assertEquals(NOW, f.store.lastSuccess())
     }
 
-    @Test fun `final response prefetch detects concurrent closure without submitting`() = runTest {
+    @Test fun `answer to a request closed elsewhere rolls back and recovers the canonical closure`() = runTest {
         val f = fixture()
         f.repo.refresh()
-        f.api.fetched = item(status = StatusDto.RESOLVED).copy(version = 2, responseChoice = "done")
+        f.api.fetched = item(status = StatusDto.RESOLVED).copy(version = 2, responseChoice = "other")
+        f.api.open = emptyList()
+        f.api.writeError = ApiError.AlreadyClosed(null)
+        val error = async(start = CoroutineStart.UNDISPATCHED) { f.repo.errors.first() }
         assertFalse(f.repo.answer("a", FinalAnswer.Choice("done")))
-        assertEquals(0, f.api.submissions)
-        assertEquals(StatusDto.RESOLVED, f.repo.item("a").first()!!.status)
+        assertTrue(error.await() is ApiError.AlreadyClosed)
+        assertEquals(1, f.api.submissions)
+        assertEquals("other", f.repo.item("a").first()!!.responseChoice)
+        assertEquals(2L, f.repo.item("a").first()!!.version)
+        assertNull(f.store.get("a")!!.optimisticTag)
     }
 
     @Test fun `final response persists server canonical result after exactly one submission`() = runTest {
@@ -457,7 +469,7 @@ class ItemRepositoryTest {
         f.repo.refresh()
         f.api.result = item(status = StatusDto.RESOLVED).copy(version = 2, responseText = "canonical", responseBy = ResponseByDto.PHONE)
         assertTrue(f.repo.answer("a", FinalAnswer.Text("reply")))
-        assertEquals(listOf("open", "get:a", "text:a:reply"), f.api.calls)
+        assertEquals(listOf("open", "text:a:reply"), f.api.calls)
         assertEquals("canonical", f.repo.item("a").first()!!.responseText)
         assertTrue(f.repo.openItems.first().isEmpty())
     }
@@ -470,7 +482,7 @@ class ItemRepositoryTest {
         f.api.open = emptyList()
         assertFalse(f.repo.answer("a", FinalAnswer.Dismiss))
         assertEquals(1, f.api.submissions)
-        assertEquals(listOf("open", "get:a", "dismiss:a", "get:a", "open"), f.api.calls)
+        assertEquals(listOf("open", "dismiss:a", "get:a", "open"), f.api.calls)
         assertEquals(SyncState.Current(NOW), f.repo.syncState.value)
         assertTrue(f.repo.openItems.first().isEmpty())
         assertEquals(StatusDto.DISMISSED, f.repo.item("a").first()?.status)
@@ -590,17 +602,148 @@ class ItemRepositoryTest {
         assertTrue(f.repo.openItems.first().isEmpty())
     }
 
-    @Test fun `cancelled optimistic write rolls back and disables mutations without swallowing cancellation`() = runTest {
+    @Test fun `leaving the caller does not cancel an optimistic write`() = runTest {
         val f = fixture()
         f.repo.refresh()
-        f.api.beforeWrite = { CompletableDeferred<Unit>().await() }
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.result = item().copy(version = 2, checks = listOf(CheckDto("step", true, NOW.toString())))
         val write = launch { f.repo.setCheck("a", 0, true) }
         runCurrent()
-        assertTrue(f.repo.item("a").first()!!.checks[0].done)
         write.cancelAndJoin()
-        assertFalse(f.repo.item("a").first()!!.checks[0].done)
-        assertFalse(f.repo.syncState.value.mutationsEnabled)
         assertTrue(write.isCancelled)
+        assertTrue(f.repo.item("a").first()!!.checks[0].done)
+        release.complete(Unit)
+        runCurrent()
+        assertEquals(2L, f.repo.item("a").first()!!.version)
+        assertNull(f.store.get("a")!!.optimisticTag)
+        assertTrue(f.repo.syncState.value.mutationsEnabled)
+        assertEquals(1, f.api.submissions)
+    }
+
+    @Test fun `cancelled repository scope rolls back the optimistic write and disables mutations`() = runTest {
+        val store = MemoryStorage()
+        val api = FakeApi()
+        val scope = kotlinx.coroutines.CoroutineScope(backgroundScope.coroutineContext + kotlinx.coroutines.Job())
+        val repo = DefaultItemRepository(store, { api }, FakeCredentials(), scope, Clock.fixed(NOW, ZoneOffset.UTC))
+        repo.refresh()
+        api.beforeWrite = { CompletableDeferred<Unit>().await() }
+        val write = async { runCatching { repo.setCheck("a", 0, true) } }
+        runCurrent()
+        assertTrue(repo.item("a").first()!!.checks[0].done)
+        scope.cancel()
+        assertTrue(write.await().exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertFalse(store.get("a")!!.canonical.checks[0].done)
+        assertFalse(repo.syncState.value.mutationsEnabled)
+    }
+
+    @Test fun `seen is stored before the server replies then commits canonical`() = runTest {
+        val f = fyiFixture()
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.result = f.api.open.single().copy(status = StatusDto.DISMISSED, version = 2, seenAt = "2026-09-04T12:00:01Z", resolvedAt = "2026-09-04T12:00:01Z")
+        val seen = async { f.repo.markSeen("a", 1) }
+        runCurrent()
+        val optimistic = f.repo.item("a").first()!!
+        assertEquals(StatusDto.DISMISSED, optimistic.status)
+        assertEquals(NOW.toString(), optimistic.seenAt)
+        assertEquals(NOW.toString(), optimistic.resolvedAt)
+        assertTrue(f.repo.openItems.first().isEmpty())
+        assertTrue(f.repo.markSeen("a", 1))
+        release.complete(Unit)
+        assertTrue(seen.await())
+        assertEquals("2026-09-04T12:00:01Z", f.repo.item("a").first()!!.seenAt)
+        assertNull(f.store.get("a")!!.optimisticTag)
+        assertEquals(1, f.api.submissions)
+    }
+
+    @Test fun `rejected seen restores the exact previous row and reports the error`() = runTest {
+        val f = fyiFixture()
+        val before = f.store.get("a")
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.writeError = ApiError.Validation(null)
+        val error = async(start = CoroutineStart.UNDISPATCHED) { f.repo.errors.first() }
+        val seen = async { f.repo.markSeen("a", 1) }
+        runCurrent()
+        assertNotNull(f.repo.item("a").first()!!.seenAt)
+        release.complete(Unit)
+        assertFalse(seen.await())
+        assertEquals(before, f.store.get("a"))
+        assertTrue(error.await() is ApiError.Validation)
+        assertEquals(1, f.api.submissions)
+    }
+
+    @Test fun `pending move switches lanes before the server replies and duplicates send nothing`() = runTest {
+        val f = fixture()
+        f.repo.refresh()
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.result = item().copy(version = 2, pendingAt = "2026-09-04T12:00:01Z")
+        val move = async { f.repo.setPending("a", true) }
+        runCurrent()
+        assertEquals(NOW.toString(), f.repo.item("a").first()!!.pendingAt)
+        assertTrue(f.repo.setPending("a", true))
+        release.complete(Unit)
+        assertTrue(move.await())
+        assertEquals("2026-09-04T12:00:01Z", f.repo.item("a").first()!!.pendingAt)
+        assertNull(f.store.get("a")!!.optimisticTag)
+        assertEquals(listOf("open", "pending:a:true"), f.api.calls)
+    }
+
+    @Test fun `rejected pending move restores the exact previous row and reports the error`() = runTest {
+        val f = fixture()
+        f.repo.refresh()
+        f.api.result = item().copy(version = 2, pendingAt = NOW.toString())
+        assertTrue(f.repo.setPending("a", true))
+        val before = f.store.get("a")
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.writeError = ApiError.Validation(null)
+        val error = async(start = CoroutineStart.UNDISPATCHED) { f.repo.errors.first() }
+        val move = async { f.repo.setPending("a", false) }
+        runCurrent()
+        assertNull(f.repo.item("a").first()!!.pendingAt)
+        release.complete(Unit)
+        assertFalse(move.await())
+        assertEquals(before, f.store.get("a"))
+        assertTrue(error.await() is ApiError.Validation)
+    }
+
+    @Test fun `answer is stored without any read before the write and a duplicate sends nothing`() = runTest {
+        val f = fixture()
+        f.repo.refresh()
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.beforeGet = { error("answer must not wait on a read") }
+        f.api.result = item(status = StatusDto.RESOLVED).copy(version = 2, responseChoice = "done", responseBy = ResponseByDto.PHONE)
+        val answer = async { f.repo.answer("a", FinalAnswer.Choice("done")) }
+        runCurrent()
+        assertEquals(StatusDto.RESOLVED, f.repo.item("a").first()!!.status)
+        assertNotNull(f.store.get("a")!!.optimisticTag)
+        assertFalse(f.repo.answer("a", FinalAnswer.Choice("done")))
+        release.complete(Unit)
+        assertTrue(answer.await())
+        assertEquals(listOf("open", "choice:a:done"), f.api.calls)
+    }
+
+    @Test fun `seen FYI reply is visible before the server replies and rolls back on failure`() = runTest {
+        val f = fixture()
+        f.api.open = emptyList()
+        val seen = item().copy(kind = ItemKindDto.FYI, status = StatusDto.DISMISSED, seenAt = "2026-09-29T12:00:00Z")
+        f.store.upsert(listOf(ItemMapper.toEntity(seen)))
+        f.repo.refresh()
+        val before = f.store.get("a")
+        val release = CompletableDeferred<Unit>()
+        f.api.beforeWrite = { release.await() }
+        f.api.writeError = ApiError.Validation(null)
+        val reply = async { f.repo.answer("a", FinalAnswer.Text("Thanks")) }
+        runCurrent()
+        assertEquals("Thanks", f.repo.item("a").first()!!.responseText)
+        assertFalse(f.repo.item("a").first()!!.canReply)
+        release.complete(Unit)
+        assertFalse(reply.await())
+        assertEquals(before, f.store.get("a"))
     }
 
     @Test fun `older open prefetch cannot permit answering a newer cached closure`() = runTest {
@@ -846,6 +989,11 @@ class ItemRepositoryTest {
         val api = FakeApi()
         val credentials = FakeCredentials()
         return Fixture(store, api, credentials, DefaultItemRepository(store, { api }, credentials, backgroundScope, Clock.fixed(NOW, ZoneOffset.UTC)))
+    }
+
+    private suspend fun TestScope.fyiFixture(): Fixture = fixture().also { f ->
+        f.api.open = listOf(item().copy(kind = ItemKindDto.FYI, choices = emptyList(), checks = emptyList()))
+        assertTrue(f.repo.refresh())
     }
 
     private data class Fixture(val store: MemoryStorage, val api: FakeApi, val credentials: FakeCredentials, val repo: DefaultItemRepository)
